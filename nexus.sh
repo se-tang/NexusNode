@@ -64,10 +64,12 @@ uninstall_core() {
         xray)
             run_step "卸载 Xray-core 服务、配置与节点链接" "
                 systemctl disable --now nexus-xray xray 2>/dev/null || true;
-                service_ctl stop nexus-xray;
-                service_ctl disable nexus-xray;
-                pkill -x xray 2>/dev/null || true;
-                rm -f /etc/systemd/system/nexus-xray.service /etc/init.d/nexus-xray;
+                rc-service nexus-xray stop 2>/dev/null || true;
+                rc-update del nexus-xray default 2>/dev/null || true;
+                [ -f /run/nexus-xray.pid ] && kill -9 \$(cat /run/nexus-xray.pid 2>/dev/null) 2>/dev/null || true;
+                pkill -9 -x xray 2>/dev/null || true;
+                pkill -9 -f '/etc/nexusnode/xray' 2>/dev/null || true;
+                rm -f /etc/systemd/system/nexus-xray.service /etc/init.d/nexus-xray /run/nexus-xray.pid;
                 systemctl daemon-reload 2>/dev/null || true;
                 systemctl reset-failed 2>/dev/null || true;
                 rm -rf ${NEXUS_DIR}/xray ${NEXUS_DIR}/links/xray_*.txt /usr/local/etc/xray
@@ -77,10 +79,12 @@ uninstall_core() {
         singbox)
             run_step "卸载 sing-box 服务、配置与端口跳跃规则" "
                 systemctl disable --now nexus-singbox sing-box 2>/dev/null || true;
-                service_ctl stop nexus-singbox;
-                service_ctl disable nexus-singbox;
-                pkill -x sing-box 2>/dev/null || true;
-                rm -f /etc/systemd/system/nexus-singbox.service /etc/init.d/nexus-singbox;
+                rc-service nexus-singbox stop 2>/dev/null || true;
+                rc-update del nexus-singbox default 2>/dev/null || true;
+                [ -f /run/nexus-singbox.pid ] && kill -9 \$(cat /run/nexus-singbox.pid 2>/dev/null) 2>/dev/null || true;
+                pkill -9 -x sing-box 2>/dev/null || true;
+                pkill -9 -f '/etc/nexusnode/sing-box' 2>/dev/null || true;
+                rm -f /etc/systemd/system/nexus-singbox.service /etc/init.d/nexus-singbox /run/nexus-singbox.pid;
                 systemctl daemon-reload 2>/dev/null || true;
                 systemctl reset-failed 2>/dev/null || true;
                 nft delete table inet nexus_hop 2>/dev/null || true;
@@ -166,17 +170,20 @@ manage_nodes_menu() {
 uninstall_all() {
     run_step "停止并清理所有 NexusNode 守护服务与配置" "
         systemctl disable --now nexus-xray nexus-singbox nexus-warp xray sing-box 2>/dev/null || true;
-        service_ctl stop nexus-xray;
-        service_ctl stop nexus-singbox;
-        service_ctl stop nexus-warp;
-        pkill -x xray 2>/dev/null || true;
-        pkill -x sing-box 2>/dev/null || true;
-        pkill -x wireproxy 2>/dev/null || true;
-        rm -f /etc/systemd/system/nexus-*.service /etc/init.d/nexus-*;
+        for s in nexus-xray nexus-singbox nexus-warp; do
+            rc-service \$s stop 2>/dev/null || true;
+            rc-update del \$s default 2>/dev/null || true;
+            [ -f /run/\${s}.pid ] && kill -9 \$(cat /run/\${s}.pid 2>/dev/null) 2>/dev/null || true;
+        done;
+        pkill -9 -x xray 2>/dev/null || true;
+        pkill -9 -x sing-box 2>/dev/null || true;
+        pkill -9 -x wireproxy 2>/dev/null || true;
+        pkill -9 -f '/etc/nexusnode/' 2>/dev/null || true;
+        rm -f /etc/systemd/system/nexus-*.service /etc/init.d/nexus-* /run/nexus-*.pid;
         systemctl daemon-reload 2>/dev/null || true;
         systemctl reset-failed 2>/dev/null || true;
         nft delete table inet nexus_hop 2>/dev/null || true;
-        rm -rf ${NEXUS_DIR} /opt/NexusNode /usr/local/etc/xray /etc/sing-box ${NEXUS_BIN}/xray ${NEXUS_BIN}/sing-box ${NEXUS_BIN}/wgcf ${NEXUS_BIN}/wireproxy /usr/local/bin/nexus /usr/local/bin/nx
+        rm -rf ${NEXUS_DIR} /opt/NexusNode /var/log/nexusnode /usr/local/etc/xray /etc/sing-box ${NEXUS_BIN}/xray ${NEXUS_BIN}/sing-box ${NEXUS_BIN}/wgcf ${NEXUS_BIN}/wireproxy /usr/local/bin/nexus /usr/local/bin/nx
     "
     ui_ok "NexusNode 已彻底卸载干净。"
 }
