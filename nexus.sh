@@ -68,7 +68,6 @@ uninstall_core() {
                 rc-update del nexus-xray default 2>/dev/null || true;
                 [ -f /run/nexus-xray.pid ] && kill -9 \$(cat /run/nexus-xray.pid 2>/dev/null) 2>/dev/null || true;
                 pkill -9 -x xray 2>/dev/null || true;
-                pkill -9 -f '/etc/nexusnode/xray' 2>/dev/null || true;
                 rm -f /etc/systemd/system/nexus-xray.service /etc/init.d/nexus-xray /run/nexus-xray.pid;
                 systemctl daemon-reload 2>/dev/null || true;
                 systemctl reset-failed 2>/dev/null || true;
@@ -83,7 +82,6 @@ uninstall_core() {
                 rc-update del nexus-singbox default 2>/dev/null || true;
                 [ -f /run/nexus-singbox.pid ] && kill -9 \$(cat /run/nexus-singbox.pid 2>/dev/null) 2>/dev/null || true;
                 pkill -9 -x sing-box 2>/dev/null || true;
-                pkill -9 -f '/etc/nexusnode/sing-box' 2>/dev/null || true;
                 rm -f /etc/systemd/system/nexus-singbox.service /etc/init.d/nexus-singbox /run/nexus-singbox.pid;
                 systemctl daemon-reload 2>/dev/null || true;
                 systemctl reset-failed 2>/dev/null || true;
@@ -178,7 +176,6 @@ uninstall_all() {
         pkill -9 -x xray 2>/dev/null || true;
         pkill -9 -x sing-box 2>/dev/null || true;
         pkill -9 -x wireproxy 2>/dev/null || true;
-        pkill -9 -f '/etc/nexusnode/' 2>/dev/null || true;
         rm -f /etc/systemd/system/nexus-*.service /etc/init.d/nexus-* /run/nexus-*.pid;
         systemctl daemon-reload 2>/dev/null || true;
         systemctl reset-failed 2>/dev/null || true;
