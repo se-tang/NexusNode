@@ -126,7 +126,8 @@ ui_box_kv_row() {
 svc_status_badge() {
     local svc="$1"
     if (command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${svc}.service" 2>/dev/null) || \
-       (command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1); then
+       (command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1) || \
+       ([[ -f "/run/${svc}.pid" ]] && kill -0 "$(cat "/run/${svc}.pid" 2>/dev/null)" 2>/dev/null); then
         printf "${C_GREEN}运行中${C_RESET}"
     else
         printf "${C_GRAY}未启用${C_RESET}"

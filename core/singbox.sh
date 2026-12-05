@@ -4,24 +4,28 @@
 # ==============================================================================
 
 ensure_singbox_binary() {
-    if [[ -x "${NEXUS_BIN}/sing-box" ]]; then
+    if [[ -x "${NEXUS_BIN}/sing-box" ]] && "${NEXUS_BIN}/sing-box" version >/dev/null 2>&1; then
         return 0
     fi
-    local arch sb_arch="amd64"
+    rm -f "${NEXUS_BIN}/sing-box"
+
+    local arch sb_arch="amd64" libc_suffix=""
     arch=$(uname -m)
     case "$arch" in
         aarch64|arm64) sb_arch="arm64" ;;
         x86_64|amd64)  sb_arch="amd64" ;;
     esac
+    [[ -f /etc/alpine-release ]] && libc_suffix="-musl"
 
     local ver
     ver=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 5 --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | awk -F'/v' '{print $NF}' || true)
     [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && ver="1.12.12"
 
-    run_step "下载官方 sing-box v${ver} 高性能内核" "
-        curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-linux-${sb_arch}.tar.gz -o /tmp/sb.tar.gz &&
+    local pkg_name="sing-box-${ver}-linux-${sb_arch}${libc_suffix}"
+    run_step "下载官方 sing-box v${ver}${libc_suffix} 高性能内核" "
+        curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg_name}.tar.gz -o /tmp/sb.tar.gz &&
         tar -xzf /tmp/sb.tar.gz -C /tmp &&
-        mv /tmp/sing-box-${ver}-linux-${sb_arch}/sing-box ${NEXUS_BIN}/sing-box &&
+        mv /tmp/${pkg_name}/sing-box ${NEXUS_BIN}/sing-box &&
         chmod +x ${NEXUS_BIN}/sing-box &&
         rm -rf /tmp/sb.tar.gz /tmp/sing-box-*
     "

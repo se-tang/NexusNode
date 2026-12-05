@@ -118,14 +118,17 @@ WantedBy=multi-user.target
 EOF
         run_step "注册并启动 ${svc_name} 沙盒守护进程" "systemctl daemon-reload && systemctl enable ${svc_name} && systemctl restart ${svc_name} && sleep 1 && systemctl is-active --quiet ${svc_name}"
     else
+        local log_dir="/var/log/nexusnode"
+        mkdir -p "$log_dir"
         cat > "/etc/init.d/${svc_name}" <<EOF
 #!/sbin/openrc-run
 name="${desc}"
 command="${exec_cmd%% *}"
 command_args="${exec_cmd#* }"
-command_user="${NEXUS_USER}"
 command_background=true
 pidfile="/run/${svc_name}.pid"
+output_log="${log_dir}/${svc_name}.log"
+error_log="${log_dir}/${svc_name}.log"
 
 depend() {
     need net
@@ -133,7 +136,11 @@ depend() {
 }
 EOF
         chmod +x "/etc/init.d/${svc_name}"
-        run_step "注册并启动 ${svc_name} (OpenRC) 服务" "rc-update add ${svc_name} default && rc-service ${svc_name} restart"
+        if [[ -d /run/openrc ]]; then
+            run_step "注册并启动 ${svc_name} (OpenRC) 服务" "rc-update add ${svc_name} default 2>/dev/null || true; rc-service ${svc_name} restart && sleep 1 && rc-service ${svc_name} status"
+        else
+            run_step "启动 ${svc_name} 后台守护进程" "pkill -f '${exec_cmd}' 2>/dev/null || true; nohup ${exec_cmd} >>${log_dir}/${svc_name}.log 2>&1 </dev/null & echo \$! > /run/${svc_name}.pid; sleep 1 && kill -0 \$(cat /run/${svc_name}.pid 2>/dev/null) 2>/dev/null"
+        fi
     fi
 }
 
@@ -142,8 +149,11 @@ service_ctl() {
     local svc_name="$2"
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
         systemctl "$action" "$svc_name" 2>/dev/null || true
-    else
+    elif [[ -d /run/openrc ]]; then
         rc-service "$svc_name" "$action" 2>/dev/null || true
+    elif [[ "$action" == "stop" && -f "/run/${svc_name}.pid" ]]; then
+        kill "$(cat "/run/${svc_name}.pid" 2>/dev/null)" 2>/dev/null || true
+        rm -f "/run/${svc_name}.pid"
     fi
 }
 
