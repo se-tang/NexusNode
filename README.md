@@ -44,7 +44,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 ## 🧩 支持协议
 
 ### Xray-core
-- ✅ **VLESS - XTLS-Reality** — 免域名首选，支持 `/24` 同段净网扫描与同区高校/科研基地伪装优选
+- ✅ **VLESS - TCP+Reality (Vision)** — 免域名首选，支持 `/24` 同段净网扫描与同区高校/科研基地伪装优选
 - ✅ **VLESS - XHTTP+Reality** — 新一代抗 DPI 传输层，免域名直连
 - ✅ **VLESS - TCP+TLS+Vision** — 自有域名灰云直连最强，消除 TLS-in-TLS 指纹
 - ✅ **VLESS - WS + TLS** — 支持 Cloudflare CDN 与优选 IP 中转
@@ -52,7 +52,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 - ✅ **Trojan - gRPC / TLS** — gRPC 支持 CF CDN，TCP 限灰云直连
 
 ### sing-box
-- ✅ **VLESS - XTLS-Reality** — sing-box 内核版 Reality 主力
+- ✅ **VLESS - TCP+Reality (Vision)** — sing-box 内核版 Reality 主力
 - ✅ **Hysteria 2 (Hy2)** — 晚高峰 QUIC 加速，支持 UDP 端口跳跃与 pinSHA256
 - ✅ **TUIC v5** — 极致低延迟 QUIC 方案
 - ✅ **AnyTLS** — 缓解传统 TLS-in-TLS 握手特征

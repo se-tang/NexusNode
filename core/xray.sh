@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# NexusNode Xray-core Engine (Reality Vision/XHTTP, TCP+TLS+Vision, WS, gRPC, Trojan)
+# NexusNode Xray-core Engine (Multi-Inbound Coexistence + WARP/SOCKS5 Routing)
 # ==============================================================================
 
 ensure_xray_binary() {
@@ -44,6 +44,44 @@ generate_xray_reality_keys() {
     fi
 }
 
+upsert_xray_inbound() {
+    local inbound_json="$1"
+    local port="$2"
+    local cfg="${NEXUS_DIR}/xray/config.json"
+    local routing_json
+    routing_json=$(build_xray_routing_json)
+
+    if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
+        local tmp="${cfg}.tmp"
+        if echo "$routing_json" | jq -e '.routing' >/dev/null 2>&1; then
+            jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+                '.inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds | .routing = $r.routing' \
+                "$cfg" > "$tmp" 2>/dev/null
+        else
+            jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+                'del(.routing) | .inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds' \
+                "$cfg" > "$tmp" 2>/dev/null
+        fi
+        if [[ -s "$tmp" ]]; then
+            mv "$tmp" "$cfg"
+            return 0
+        fi
+        rm -f "$tmp"
+    fi
+
+    local outbounds_block
+    outbounds_block=$(build_xray_outbounds)
+    cat > "$cfg" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    ${inbound_json}
+  ],
+${outbounds_block}
+}
+EOF
+}
+
 deploy_xray_service() {
     local port="$1"
     if ! "${NEXUS_BIN}/xray" run -test -c "${NEXUS_DIR}/xray/config.json" >/dev/null 2>&1; then
@@ -66,7 +104,7 @@ deploy_xray_node() {
 
     ensure_xray_binary || return 1
 
-    local pub_ip url_ip uuid outbounds_json
+    local pub_ip url_ip uuid
     pub_ip=$(get_public_ip)
     if [[ -z "$pub_ip" ]]; then
         ui_err "无法获取服务器公网 IP。"
@@ -74,7 +112,6 @@ deploy_xray_node() {
     fi
     url_ip=$(format_ip_for_url "$pub_ip")
     uuid=$("${NEXUS_BIN}/xray" uuid)
-    outbounds_json=$(build_xray_outbounds)
     mkdir -p "${NEXUS_DIR}/xray/certs"
 
     # Domain-based protocols (tcp-tls, ws-tls, grpc-tls, trojan)
@@ -127,52 +164,50 @@ deploy_xray_node() {
         fi
 
         if [[ -z "$sni" ]]; then
-            prompt_camouflage_sni sni 1
-        elif ! is_allowed_reality_sni "$sni"; then
-            ui_err "Reality SNI 格式无效或属于已排除的 Apple/CDN/动态域名: ${sni}"
-            return 1
+            benchmark_sni sni
+            if [[ "$NON_INTERACTIVE" != "true" ]]; then
+                ui_ask "确认或修改伪装 SNI 域名" "$sni" sni
+            fi
         fi
         sni="$(validate_sni "$sni")" || return 1
     fi
 
-    local share_link title extra=""
+    local tag="xray-${mode}-${port}"
+    local inbound_json="" share_link="" title="" extra=""
     case "$mode" in
         vision)
             generate_xray_reality_keys || return 1
             local short_id
             short_id=$(openssl rand -hex 4)
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${uuid}", "flow": "xtls-rprx-vision" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "dest": "${sni}:443",
-          "xver": 0,
-          "serverNames": ["${sni}"],
-          "privateKey": "${REALITY_PRIV_KEY}",
-          "shortIds": ["${short_id}"]
-        }
-      },
-      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "vless",
+  "settings": {
+    "clients": [{ "id": "${uuid}", "flow": "xtls-rprx-vision" }],
+    "decryption": "none"
+  },
+  "streamSettings": {
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+      "show": false,
+      "dest": "${sni}:443",
+      "xver": 0,
+      "serverNames": ["${sni}"],
+      "privateKey": "${REALITY_PRIV_KEY}",
+      "shortIds": ["${short_id}"]
     }
-  ],
-${outbounds_json}
+  },
+  "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
-            title="Xray VLESS-Reality-Vision"
+            title="Xray VLESS-TCP+Reality (Vision)"
             extra="SNI: ${sni} | ShortID: ${short_id}"
             share_link="vless://${uuid}@${url_ip}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${REALITY_PUB_KEY}&sid=${short_id}&type=tcp#Nexus-Vision-${pub_ip}"
             ;;
@@ -185,69 +220,63 @@ EOF
                 ui_ask "XHTTP 路径" "$xhttp_path" xhttp_path "随机"
                 [[ "$xhttp_path" != /* ]] && xhttp_path="/${xhttp_path}"
             fi
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${uuid}" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "security": "reality",
-        "xhttpSettings": { "path": "${xhttp_path}", "mode": "auto" },
-        "realitySettings": {
-          "show": false,
-          "dest": "${sni}:443",
-          "xver": 0,
-          "serverNames": ["${sni}"],
-          "privateKey": "${REALITY_PRIV_KEY}",
-          "shortIds": ["${short_id}"]
-        }
-      }
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "vless",
+  "settings": {
+    "clients": [{ "id": "${uuid}" }],
+    "decryption": "none"
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "reality",
+    "xhttpSettings": { "path": "${xhttp_path}", "mode": "auto" },
+    "realitySettings": {
+      "show": false,
+      "dest": "${sni}:443",
+      "xver": 0,
+      "serverNames": ["${sni}"],
+      "privateKey": "${REALITY_PRIV_KEY}",
+      "shortIds": ["${short_id}"]
     }
-  ],
-${outbounds_json}
+  }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
             title="Xray VLESS-XHTTP-Reality"
             extra="SNI: ${sni} | Path: ${xhttp_path} | ShortID: ${short_id}"
             share_link="vless://${uuid}@${url_ip}:${port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${REALITY_PUB_KEY}&sid=${short_id}&type=xhttp&path=${xhttp_path}&mode=auto#Nexus-XHTTP-${pub_ip}"
             ;;
         tcp-tls)
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${uuid}", "flow": "xtls-rprx-vision" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "tls",
-        "tlsSettings": {
-          "certificates": [
-            { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
-          ]
-        }
-      },
-      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "vless",
+  "settings": {
+    "clients": [{ "id": "${uuid}", "flow": "xtls-rprx-vision" }],
+    "decryption": "none"
+  },
+  "streamSettings": {
+    "network": "tcp",
+    "security": "tls",
+    "tlsSettings": {
+      "certificates": [
+        { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
+      ]
     }
-  ],
-${outbounds_json}
+  },
+  "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
             title="Xray VLESS-TCP+TLS+Vision"
             extra="SNI: ${TLS_DOMAIN} | Flow: xtls-rprx-vision"
@@ -260,34 +289,31 @@ EOF
                 ui_ask "请输入 WebSocket 路径" "/ws" ws_path
                 [[ "$ws_path" != /* ]] && ws_path="/${ws_path}"
             fi
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${uuid}" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "security": "tls",
-        "tlsSettings": {
-          "alpn": ["http/1.1"],
-          "certificates": [
-            { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
-          ]
-        },
-        "wsSettings": { "path": "${ws_path}" }
-      }
-    }
-  ],
-${outbounds_json}
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "vless",
+  "settings": {
+    "clients": [{ "id": "${uuid}" }],
+    "decryption": "none"
+  },
+  "streamSettings": {
+    "network": "ws",
+    "security": "tls",
+    "tlsSettings": {
+      "alpn": ["http/1.1"],
+      "certificates": [
+        { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
+      ]
+    },
+    "wsSettings": { "path": "${ws_path}" }
+  }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
             title="Xray VLESS-WS+TLS"
             extra="SNI: ${TLS_DOMAIN} | Path: ${ws_path}"
@@ -298,34 +324,31 @@ EOF
             if [[ "$NON_INTERACTIVE" != "true" ]]; then
                 ui_ask "请输入 gRPC ServiceName" "grpc" grpc_svc
             fi
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${uuid}" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "grpc",
-        "security": "tls",
-        "tlsSettings": {
-          "alpn": ["h2"],
-          "certificates": [
-            { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
-          ]
-        },
-        "grpcSettings": { "serviceName": "${grpc_svc}" }
-      }
-    }
-  ],
-${outbounds_json}
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "vless",
+  "settings": {
+    "clients": [{ "id": "${uuid}" }],
+    "decryption": "none"
+  },
+  "streamSettings": {
+    "network": "grpc",
+    "security": "tls",
+    "tlsSettings": {
+      "alpn": ["h2"],
+      "certificates": [
+        { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
+      ]
+    },
+    "grpcSettings": { "serviceName": "${grpc_svc}" }
+  }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
             title="Xray VLESS-gRPC+TLS"
             extra="SNI: ${TLS_DOMAIN} | ServiceName: ${grpc_svc}"
@@ -344,31 +367,28 @@ EOF
                 extra_stream=", \"grpcSettings\": { \"serviceName\": \"${grpc_svc}\" }"
                 extra_link="type=grpc&serviceName=${grpc_svc}&mode=gun"
             fi
-            cat > "${NEXUS_DIR}/xray/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "listen": "::",
-      "port": ${port},
-      "protocol": "trojan",
-      "settings": {
-        "clients": [{ "password": "${password}" }]
-      },
-      "streamSettings": {
-        "network": "${net_type}",
-        "security": "tls",
-        "tlsSettings": {
-          "certificates": [
-            { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
-          ]
-        }${extra_stream}
-      }
-    }
-  ],
-${outbounds_json}
+  "tag": "${tag}",
+  "listen": "::",
+  "port": ${port},
+  "protocol": "trojan",
+  "settings": {
+    "clients": [{ "password": "${password}" }]
+  },
+  "streamSettings": {
+    "network": "${net_type}",
+    "security": "tls",
+    "tlsSettings": {
+      "certificates": [
+        { "certificateFile": "${TLS_CERT_FILE}", "keyFile": "${TLS_KEY_FILE}" }
+      ]
+    }${extra_stream}
+  }
 }
 EOF
+)
+            upsert_xray_inbound "$inbound_json" "$port" || return 1
             deploy_xray_service "$port" || return 1
             title="Xray Trojan-${net_type^^}"
             extra="SNI: ${TLS_DOMAIN} | Network: ${net_type}"
@@ -385,7 +405,7 @@ EOF
             ;;
     esac
 
-    rm -f "${NEXUS_DIR}/links/xray_"*.txt
-    echo "$share_link" > "${NEXUS_DIR}/links/xray_${mode}.txt"
+    rm -f "${NEXUS_DIR}/links/xray_"*_"${port}.txt"
+    echo "$share_link" > "${NEXUS_DIR}/links/xray_${mode}_${port}.txt"
     ui_node_card "$title" "${TLS_DOMAIN:-$pub_ip}" "$port" "$extra" "$share_link"
 }

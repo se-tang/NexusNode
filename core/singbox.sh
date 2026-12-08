@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# NexusNode sing-box Engine (Reality, Hysteria2, TUIC v5, AnyTLS, SS-2022, Mixed)
+# NexusNode sing-box Engine (Multi-Inbound Coexistence + WARP/SOCKS5 Routing)
 # ==============================================================================
 
 ensure_singbox_binary() {
@@ -39,6 +39,38 @@ build_singbox_routing() {
     printf '  %s\n' "$j"
 }
 
+upsert_singbox_inbound() {
+    local inbound_json="$1"
+    local port="$2"
+    local cfg="${NEXUS_DIR}/sing-box/config.json"
+    local routing_json
+    routing_json=$(build_singbox_routing_json)
+
+    if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
+        local tmp="${cfg}.tmp"
+        jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+            '.inbounds = ((.inbounds // []) | map(select(.listen_port != $p))) + [$inb] | .outbounds = $r.outbounds | .route = $r.route' \
+            "$cfg" > "$tmp" 2>/dev/null
+        if [[ -s "$tmp" ]]; then
+            mv "$tmp" "$cfg"
+            return 0
+        fi
+        rm -f "$tmp"
+    fi
+
+    local routing_block
+    routing_block=$(build_singbox_routing)
+    cat > "$cfg" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "inbounds": [
+    ${inbound_json}
+  ],
+${routing_block}
+}
+EOF
+}
+
 deploy_singbox_service() {
     local port="$1"
     shift
@@ -68,15 +100,13 @@ deploy_singbox_node() {
 
     ensure_singbox_binary || return 1
 
-    local pub_ip url_ip routing_block
+    local pub_ip url_ip
     pub_ip=$(get_public_ip)
     if [[ -z "$pub_ip" ]]; then
         ui_err "无法获取服务器公网 IP。"
         return 1
     fi
     url_ip=$(format_ip_for_url "$pub_ip")
-    routing_block=$(build_singbox_routing)
-    mkdir -p "${NEXUS_DIR}/sing-box/certs"
 
     if [[ -z "$port" ]]; then
         local def_port
@@ -91,14 +121,16 @@ deploy_singbox_node() {
         port="$(get_valid_port "$port")" || return 1
     fi
 
-    local share_link title extra=""
+    local cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"
+    mkdir -p "$cert_dir"
+    local tag="sb-${mode}-${port}"
+    local inbound_json="" share_link="" title="" extra=""
+
     case "$mode" in
         reality)
             if [[ -z "$sni" ]]; then
-                prompt_camouflage_sni sni 1
-            elif ! is_allowed_reality_sni "$sni"; then
-                ui_err "Reality SNI 格式无效或属于已排除的 Apple/CDN/动态域名: ${sni}"
-                return 1
+                benchmark_sni sni
+                [[ "$NON_INTERACTIVE" != "true" ]] && ui_ask "确认或修改伪装 SNI 域名" "$sni" sni
             fi
             sni="$(validate_sni "$sni")" || return 1
 
@@ -116,40 +148,36 @@ deploy_singbox_node() {
                 return 1
             fi
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "vless",
-      "tag": "vless-reality",
-      "listen": "::",
-      "listen_port": ${port},
-      "users": [
-        { "name": "nexus", "uuid": "${uuid}", "flow": "xtls-rprx-vision" }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "${sni}",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "${sni}", "server_port": 443 },
-          "private_key": "${priv_key}",
-          "short_id": [ "${short_id}" ]
-        }
-      }
-    }
+  "type": "vless",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "users": [
+    { "name": "nexus", "uuid": "${uuid}", "flow": "xtls-rprx-vision" }
   ],
-${routing_block}
+  "tls": {
+    "enabled": true,
+    "server_name": "${sni}",
+    "reality": {
+      "enabled": true,
+      "handshake": { "server": "${sni}", "server_port": 443 },
+      "private_key": "${priv_key}",
+      "short_id": [ "${short_id}" ]
+    }
+  }
 }
 EOF
+)
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "tcp" || return 1
-            title="sing-box VLESS-Reality"
+            title="sing-box VLESS-TCP+Reality (Vision)"
             extra="SNI: ${sni} | ShortID: ${short_id}"
             share_link="vless://${uuid}@${url_ip}:${port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}&type=tcp&flow=xtls-rprx-vision#Nexus-SB-Reality-${pub_ip}"
             ;;
         hy2)
-            prepare_self_signed_tls "${NEXUS_DIR}/sing-box/certs" "$sni" "$pub_ip" || return 1
+            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
 
             local use_obfs="N" obfs_block="" obfs_query="" obfs_info="关闭"
             if [[ "$NON_INTERACTIVE" != "true" ]]; then
@@ -162,33 +190,28 @@ EOF
             if [[ "$use_obfs" =~ ^[Yy]$ ]]; then
                 local obfs_pass
                 obfs_pass=$(openssl rand -hex 8)
-                obfs_block="      \"obfs\": { \"type\": \"salamander\", \"password\": \"${obfs_pass}\" },"
+                obfs_block="  \"obfs\": { \"type\": \"salamander\", \"password\": \"${obfs_pass}\" },"
                 obfs_query="&obfs=salamander&obfs-password=${obfs_pass}"
                 obfs_info="salamander"
             fi
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "hysteria2",
-      "tag": "hy2-in",
-      "listen": "::",
-      "listen_port": ${port},
-      "users": [ { "name": "nexus", "password": "${password}" } ],
+  "type": "hysteria2",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "users": [ { "name": "nexus", "password": "${password}" } ],
 ${obfs_block}
-      "tls": {
-        "enabled": true,
-        "alpn": [ "h3" ],
-        "certificate_path": "${TLS_CERT_FILE}",
-        "key_path": "${TLS_KEY_FILE}"
-      }
-    }
-  ],
-${routing_block}
+  "tls": {
+    "enabled": true,
+    "alpn": [ "h3" ],
+    "certificate_path": "${TLS_CERT_FILE}",
+    "key_path": "${TLS_KEY_FILE}"
+  }
 }
 EOF
+)
             local mport_query="" mport_extra=""
             if [[ -n "$hop_range" && "$hop_range" =~ ^[0-9]+:[0-9]+$ ]]; then
                 setup_hy2_port_hopping "$port" "$hop_range"
@@ -197,72 +220,65 @@ EOF
                 mport_extra=" | 跳跃: ${mport_str}"
             fi
 
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "udp" || return 1
             title="sing-box Hysteria 2"
             extra="SNI: ${TLS_DOMAIN} | 混淆: ${obfs_info}${mport_extra}"
             share_link="hysteria2://${password}@${url_ip}:${port}/?sni=${TLS_DOMAIN}&insecure=1&pinSHA256=${TLS_CERT_SHA256}${obfs_query}${mport_query}#Nexus-Hy2-${pub_ip}"
             ;;
         tuic)
-            prepare_self_signed_tls "${NEXUS_DIR}/sing-box/certs" "$sni" "$pub_ip" || return 1
+            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
             local uuid password
             uuid=$(cat /proc/sys/kernel/random/uuid)
             password=$(openssl rand -hex 12)
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "tuic",
-      "tag": "tuic-in",
-      "listen": "::",
-      "listen_port": ${port},
-      "users": [ { "name": "nexus", "uuid": "${uuid}", "password": "${password}" } ],
-      "congestion_control": "bbr",
-      "auth_timeout": "3s",
-      "zero_rtt_handshake": false,
-      "heartbeat": "10s",
-      "tls": {
-        "enabled": true,
-        "alpn": [ "h3" ],
-        "certificate_path": "${TLS_CERT_FILE}",
-        "key_path": "${TLS_KEY_FILE}"
-      }
-    }
-  ],
-${routing_block}
+  "type": "tuic",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "users": [ { "name": "nexus", "uuid": "${uuid}", "password": "${password}" } ],
+  "congestion_control": "bbr",
+  "auth_timeout": "3s",
+  "zero_rtt_handshake": false,
+  "heartbeat": "10s",
+  "tls": {
+    "enabled": true,
+    "alpn": [ "h3" ],
+    "certificate_path": "${TLS_CERT_FILE}",
+    "key_path": "${TLS_KEY_FILE}"
+  }
 }
 EOF
+)
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "udp" || return 1
             title="sing-box TUIC v5"
             extra="SNI: ${TLS_DOMAIN} | CC: bbr"
             share_link="tuic://${uuid}:${password}@${url_ip}:${port}?congestion_control=bbr&alpn=h3&sni=${TLS_DOMAIN}&allow_insecure=1#Nexus-TUIC-${pub_ip}"
             ;;
         anytls)
-            prepare_self_signed_tls "${NEXUS_DIR}/sing-box/certs" "$sni" "$pub_ip" || return 1
+            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
             local password
             password=$(openssl rand -hex 12)
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "anytls",
-      "tag": "anytls-in",
-      "listen": "::",
-      "listen_port": ${port},
-      "users": [ { "name": "nexus", "password": "${password}" } ],
-      "tls": {
-        "enabled": true,
-        "certificate_path": "${TLS_CERT_FILE}",
-        "key_path": "${TLS_KEY_FILE}"
-      }
-    }
-  ],
-${routing_block}
+  "type": "anytls",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "users": [ { "name": "nexus", "password": "${password}" } ],
+  "tls": {
+    "enabled": true,
+    "certificate_path": "${TLS_CERT_FILE}",
+    "key_path": "${TLS_KEY_FILE}"
+  }
 }
 EOF
+)
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "tcp" || return 1
             title="sing-box AnyTLS"
             extra="SNI: ${TLS_DOMAIN}"
@@ -272,22 +288,18 @@ EOF
             local method="2022-blake3-aes-128-gcm" password creds_b64
             password=$(openssl rand -base64 16)
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "shadowsocks",
-      "tag": "ss-in",
-      "listen": "::",
-      "listen_port": ${port},
-      "method": "${method}",
-      "password": "${password}"
-    }
-  ],
-${routing_block}
+  "type": "shadowsocks",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "method": "${method}",
+  "password": "${password}"
 }
 EOF
+)
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "tcp" "udp" || return 1
             creds_b64=$(base64_encode_oneline "${method}:${password}")
             title="sing-box Shadowsocks-2022"
@@ -303,21 +315,17 @@ EOF
                 ui_ask "SOCKS5/HTTP 密码" "$password" password "随机"
             fi
 
-            cat > "${NEXUS_DIR}/sing-box/config.json" <<EOF
+            inbound_json=$(cat <<EOF
 {
-  "log": { "level": "warn", "timestamp": true },
-  "inbounds": [
-    {
-      "type": "mixed",
-      "tag": "mixed-in",
-      "listen": "::",
-      "listen_port": ${port},
-      "users": [ { "username": "${username}", "password": "${password}" } ]
-    }
-  ],
-${routing_block}
+  "type": "mixed",
+  "tag": "${tag}",
+  "listen": "::",
+  "listen_port": ${port},
+  "users": [ { "username": "${username}", "password": "${password}" } ]
 }
 EOF
+)
+            upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "tcp" || return 1
             title="sing-box SOCKS5 / HTTP"
             extra="账号: ${username} | 密码: ${password}"
@@ -329,7 +337,7 @@ EOF
             ;;
     esac
 
-    rm -f "${NEXUS_DIR}/links/singbox_"*.txt
-    echo "$share_link" > "${NEXUS_DIR}/links/singbox_${mode}.txt"
+    rm -f "${NEXUS_DIR}/links/singbox_"*_"${port}.txt"
+    echo "$share_link" > "${NEXUS_DIR}/links/singbox_${mode}_${port}.txt"
     ui_node_card "$title" "$pub_ip" "$port" "$extra" "$share_link"
 }

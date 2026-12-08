@@ -133,7 +133,41 @@ manage_nodes_menu() {
                     local target_file="${files[$((del_idx - 1))]}"
                     local base_name
                     base_name="$(basename "$target_file" .txt)"
-                    if [[ "$base_name" == xray_* ]]; then
+                    if [[ "$base_name" =~ ^xray_.*_([0-9]+)$ ]]; then
+                        local del_port="${BASH_REMATCH[1]}"
+                        local cfg="${NEXUS_DIR}/xray/config.json"
+                        rm -f "$target_file"
+                        if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1; then
+                            local tmp="${cfg}.tmp"
+                            jq --argjson p "$del_port" '.inbounds = ((.inbounds // []) | map(select(.port != $p)))' "$cfg" > "$tmp" 2>/dev/null && mv "$tmp" "$cfg" || rm -f "$tmp"
+                            if [[ $(jq -r '.inbounds | length' "$cfg" 2>/dev/null || echo 0) -eq 0 ]]; then
+                                uninstall_core "xray"
+                            else
+                                service_ctl restart nexus-xray
+                                ui_ok "已删除节点 ${base_name}，其余 Xray 节点保持运行。"
+                            fi
+                        else
+                            uninstall_core "xray"
+                        fi
+                    elif [[ "$base_name" =~ ^singbox_.*_([0-9]+)$ ]]; then
+                        local del_port="${BASH_REMATCH[1]}"
+                        local cfg="${NEXUS_DIR}/sing-box/config.json"
+                        rm -f "$target_file"
+                        rm -rf "${NEXUS_DIR}/sing-box/certs/${del_port}"
+                        if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1; then
+                            local tmp="${cfg}.tmp"
+                            jq --argjson p "$del_port" '.inbounds = ((.inbounds // []) | map(select(.listen_port != $p)))' "$cfg" > "$tmp" 2>/dev/null && mv "$tmp" "$cfg" || rm -f "$tmp"
+                            if [[ $(jq -r '.inbounds | length' "$cfg" 2>/dev/null || echo 0) -eq 0 ]]; then
+                                uninstall_core "singbox"
+                            else
+                                [[ "$base_name" == singbox_hy2_* ]] && nft delete table inet nexus_hop 2>/dev/null || true
+                                service_ctl restart nexus-singbox
+                                ui_ok "已删除节点 ${base_name}，其余 sing-box 节点保持运行。"
+                            fi
+                        else
+                            uninstall_core "singbox"
+                        fi
+                    elif [[ "$base_name" == xray_* ]]; then
                         uninstall_core "xray"
                     elif [[ "$base_name" == singbox_* ]]; then
                         uninstall_core "singbox"
@@ -332,7 +366,7 @@ handle_cli_args() {
 tui_xray_menu() {
     ui_header
     printf "  ${C_BOLD}[Xray-core 协议部署]${C_RESET}\n\n"
-    printf "  ${C_CYAN}1.${C_RESET} VLESS - XTLS-Reality   ${C_GRAY}(免域名首选，同段/高校科研智能伪装)${C_RESET}\n"
+    printf "  ${C_CYAN}1.${C_RESET} VLESS - TCP+Reality (Vision) ${C_GRAY}(免域名首选，同段/高校科研智能伪装)${C_RESET}\n"
     printf "  ${C_CYAN}2.${C_RESET} VLESS - XHTTP+Reality  ${C_GRAY}(新一代抗 DPI，免域名直连)${C_RESET}\n"
     printf "  ${C_CYAN}3.${C_RESET} VLESS - TCP+TLS+Vision ${C_GRAY}(需自有域名，灰云直连最强)${C_RESET}\n"
     printf "  ${C_CYAN}4.${C_RESET} VLESS - WS + TLS       ${C_GRAY}(需自有域名，小黄云 SSL 需设为 Full)${C_RESET}\n"
@@ -357,7 +391,7 @@ tui_xray_menu() {
 tui_singbox_menu() {
     ui_header
     printf "  ${C_BOLD}[sing-box 协议部署]${C_RESET}\n\n"
-    printf "  ${C_CYAN}1.${C_RESET} VLESS - XTLS-Reality   ${C_GRAY}(高性能 Reality 主力)${C_RESET}\n"
+    printf "  ${C_CYAN}1.${C_RESET} VLESS - TCP+Reality (Vision) ${C_GRAY}(高性能 Reality 主力)${C_RESET}\n"
     printf "  ${C_CYAN}2.${C_RESET} Hysteria 2 (Hy2)       ${C_GRAY}(晚高峰加速 + 端口跳跃 + pinSHA256)${C_RESET}\n"
     printf "  ${C_CYAN}3.${C_RESET} TUIC v5                ${C_GRAY}(极致低时延 QUIC 协议)${C_RESET}\n"
     printf "  ${C_CYAN}4.${C_RESET} AnyTLS                 ${C_GRAY}(新一代抗 TLS-in-TLS 指纹)${C_RESET}\n"
