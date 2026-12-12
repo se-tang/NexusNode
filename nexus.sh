@@ -77,9 +77,9 @@ manage_nodes_menu() {
         fi
 
         ui_rule
-        ui_option d '删除指定节点' '' danger
-        ui_option x '卸载 Xray-core' '' danger
-        ui_option s '卸载 sing-box' '' danger
+        ui_option d '删除指定节点' '' dange
+        ui_option x '卸载 Xray-core' '' dange
+        ui_option s '卸载 sing-box' '' dange
         ui_info '仅清理本机已登记的资源。'
         local act
         ui_menu_read 0 act
@@ -322,7 +322,7 @@ tui_ops_menu() {
     ui_option 6 '迁移到新主机' '通过 SSH 推送'
     printf '\n'
     ui_option 7 '设置 SOCKS5 出口'
-    ui_option 8 '清除 SOCKS5 出口' '' danger
+    ui_option 8 '清除 SOCKS5 出口' '' dange
     ui_menu_read 3 choice
     case "$choice" in
         1) install_base_deps && install_warp_outbound ;;
@@ -342,10 +342,12 @@ tui_ops_menu() {
 main_tui() {
     local choice
     while true; do
-        ui_header
+        ui_heade
+        ui_option 1 '部署 Xray-core' 'VLESS、XHTTP、Trojan' default
+        ui_option 2 '部署 sing-box' 'Hy2、TUIC、AnyTLS、SS2022'
         ui_option 3 '进阶工具箱' '分流、诊断、日志与迁移'
         ui_option 4 '节点管理' '查看链接、删除节点与内核'
-        ui_option 5 '卸载 NexusNode' '仅清理本机登记的资源' danger
+        ui_option 5 '卸载 NexusNode' '仅清理本机登记的资源' dange
         ui_menu_read 1 choice 退出
         case "$choice" in
             1) tui_xray_menu ;;

@@ -5,7 +5,7 @@
 
 # Keep the user's terminal background and font. Color is optional.
 C_RESET='' C_BOLD='' C_DIM='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED=''
-C_KEY='' C_VKEY='' C_GRAY='' C_PURPLE='' C_RULE='' C_CLEAR_LINE=''
+C_GRAY='' C_PURPLE='' C_RULE='' C_CLEAR_LINE=''
 if [[ -t 1 && ${TERM:-} != dumb ]]; then
     C_CLEAR_LINE=$'\r\033[K'
     if [[ -z ${NO_COLOR:-} ]]; then
@@ -14,7 +14,6 @@ if [[ -t 1 && ${TERM:-} != dumb ]]; then
             *256color*|*:truecolor|*:24bit)
                 C_PURPLE=$'\033[38;5;141m' C_CYAN=$'\033[38;5;80m'
                 C_GREEN=$'\033[38;5;121m' C_YELLOW=$'\033[38;5;221m' C_RED=$'\033[38;5;203m'
-                C_KEY=$'\033[38;5;17;48;5;80m' C_VKEY=$'\033[38;5;17;48;5;141m'
                 C_GRAY=$'\033[38;5;110m' C_RULE=$'\033[38;5;61m' ;;
             *)
                 C_PURPLE=$'\033[35m' C_CYAN=$'\033[36m' C_GREEN=$'\033[32m'
@@ -28,7 +27,7 @@ ui_ok()    { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
 ui_warn()  { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
 ui_err()   { printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$1"; }
 
-# Silent Task Runner with Braille Spinner
+# Silent Task Runner with Braille Spinne
 # Usage: run_step "Installing dependencies..." "apt-get update && apt-get install -y curl jq"
 run_step() {
     local msg="$1"
@@ -103,7 +102,7 @@ ui_layout() {
 }
 
 ui_rule() {
-    local bar
+    local ba
     printf -v bar '%*s' "${UI_WIDTH:-68}" ''
     printf '  %s%s%s\n' "$C_RULE" "${bar// /─}" "$C_RESET"
 }
@@ -119,12 +118,12 @@ ui_title() {
 }
 
 ui_key() {
-    local color=${C_KEY:-$C_CYAN}
+    local color=$C_CYAN
     case ${2:-} in
-        default) color=${C_VKEY:-$C_PURPLE} ;;
-        danger) printf '%s %s %s' "$C_RED" "$1" "$C_RESET"; return ;;
+        default) color=$C_PURPLE ;;
+        danger)  color=$C_RED ;;
     esac
-    printf '%s %s %s' "$color" "$1" "$C_RESET"
+    printf '%s[%s]%s' "$color" "$1" "$C_RESET"
 }
 
 # One keyboard shortcut per line, optional wide-screen annotation.
@@ -167,39 +166,11 @@ ui_service_active() {
     ([[ -f $pidfile ]] && nx_pid_matches "$(<"$pidfile")" "$svc")
 }
 
-# Two linked engine lanes. A phone keeps both shortcuts and state on one line each.
-ui_engines() {
-    local x=$1 sb=$2 xn=$3 sn=$4 half=$(((UI_WIDTH-4)/2)) rule gap
-    local a=$C_PURPLE b=$C_CYAN r=$C_RESET
-    if (( ! UI_WIDE )); then
-        printf '  '; ui_key 1 default; printf '  %sXray-core%s  %s   %d 节点\n' "$a" "$r" "$x" "$xn"
-        printf '  '; ui_key 2; printf '  %ssing-box%s   %s   %d 节点\n' "$b" "$r" "$sb" "$sn"
-        return
-    fi
-    printf -v rule '%*s' "$((half-2))" ''
-    local left right
-    gap=$(((half-3)/2))
-    printf -v left '%*s' "$gap" ''; printf -v right '%*s' "$((half-3-gap))" ''
-    rule=${rule// /─}
-    printf '  %s╭%s╮    %s╭%s╮%s\n' "$a" "$rule" "$b" "$rule" "$r"
-    printf '  %s│%s  ' "$a" "$r"; ui_key 1 default
-    printf '  %s%sXray-core%s%*s%s│    %s│%s  ' "$a" "$C_BOLD" "$r" "$((half-18))" '' "$a" "$b" "$r"
-    ui_key 2
-    printf '  %s%ssing-box%s%*s%s│%s\n' "$b" "$C_BOLD" "$r" "$((half-17))" '' "$b" "$r"
-    printf '  %s│%s  %s%*s%3d 个节点  %s│    %s│%s  %s%*s%3d 个节点  %s│%s\n' \
-        "$a" "$r" "$x" "$((half-24))" '' "$xn" "$a" "$b" "$r" "$sb" "$((half-24))" '' "$sn" "$b" "$r"
-    printf '  %s│  %sVLESS  XHTTP  Trojan%*s%s│    %s│  %sHy2  TUIC  AnyTLS  SS%*s%s│%s\n' \
-        "$a" "$C_GRAY" "$((half-24))" '' "$a" "$b" "$C_GRAY" "$((half-25))" '' "$b" "$r"
-    printf '  %s╰%s┬%s╯    %s╰%s┬%s╯%s\n' "$a" "${left// /─}" "${right// /─}" "$b" "${left// /─}" "${right// /─}" "$r"
-    printf -v left '%*s' "$((half/2+1))" ''; printf -v right '%*s' "$((half+3-half/2-1))" ''
-    printf '  %*s%s╰%s%s%s╯%s\n' "$((gap+1))" '' "$a" "${left// /─}" "$b" "${right// /─}" "$r"
-}
-
 ui_header() {
     local x="${C_GRAY}○ 未运行${C_RESET}"
     local sb=$x
     local active=0 xn=0 sn=0 file summary os arch kernel
-    local warp='未运行' socks='未配置'
+    local warp=$x socks="${C_GRAY}○ 未配置${C_RESET}"
     ui_title
     if ui_service_active nexus-xray; then x="${C_GREEN}● 运行中${C_RESET}"; active=1; fi
     if ui_service_active nexus-singbox; then sb="${C_GREEN}● 运行中${C_RESET}"; active=$((active+1)); fi
@@ -212,16 +183,20 @@ ui_header() {
         1) summary="${C_CYAN}单核运行" ;;
         0) summary="${C_YELLOW}暂未运行" ;;
     esac
-    printf '%*s%s%s  %s%d 节点%s\n' "$((UI_WIDTH-26))" '' "$summary" "$C_RESET" "$C_GRAY" "$((xn+sn))" "$C_RESET"
+    printf '    %s%s  %s%d 节点%s\n' "$summary" "$C_RESET" "$C_GRAY" "$((xn+sn))" "$C_RESET"
     os=$(sed -nE 's/^PRETTY_NAME="?([^"]*)"?$/\1/p' /etc/os-release 2>/dev/null | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//')
     arch=$(uname -m); kernel=$(uname -r | cut -d- -f1)
     printf '  %s%.16s  /  %s' "$C_GRAY" "${os:-Linux}" "$arch"
     if (( UI_WIDE )); then printf '  /  Linux %.10s  /  %s' "$kernel" "${INIT_SYSTEM:-systemd}"; fi
-    printf '%s\n\n  %s部署节点%s\n' "$C_RESET" "$C_BOLD" "$C_RESET"
-    ui_engines "$x" "$sb" "$xn" "$sn"
-    if ui_service_active nexus-warp; then warp="${C_GREEN}运行中${C_RESET}"; fi
-    if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}已配置${C_RESET}"; fi
-    printf '  %*s%sWARP  %s%s    %sSOCKS5  %s%s\n\n' "$(( (UI_WIDTH-30)/2 ))" '' "$C_GRAY" "$warp" "$C_RESET" "$C_GRAY" "$socks" "$C_RESET"
+    printf '%s\n' "$C_RESET"
+    ui_rule
+    if ui_service_active nexus-warp; then warp="${C_GREEN}● 运行中${C_RESET}"; fi
+    if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}● 已配置${C_RESET}"; fi
+    printf '  %s%-12s%s%s    %s%d 个节点%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$C_GRAY" "$xn" "$C_RESET"
+    printf '  %s%-12s%s%s    %s%d 个节点%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$C_GRAY" "$sn" "$C_RESET"
+    printf '  %-12s%s\n' WARP "$warp" SOCKS5 "$socks"
+    ui_rule
+    printf '\n'
 }
 
 ui_node_card() {

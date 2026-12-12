@@ -39,7 +39,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 ## 🖥️ 双核面板
 
 <p align="center">
-  <img src="./assets/terminal.png" width="760" alt="NexusNode 双核面板示例，左侧 Xray-core 保存了 2 个节点，右侧 sing-box 保存了 1 个节点" />
+  <img src="./assets/terminal.png" width="760" alt="NexusNode 双核面板示例，Xray-core 保存了 2 个节点，sing-box 保存了 1 个节点" />
 </p>
 
 紫色的 **`1`** 进入 Xray-core，青色的 **`2`** 进入 sing-box。图中数据为示例。**运行状态**来自服务检查，**节点数**来自本机保存的分享链接，即使服务停止，已保存的节点仍会计入总数。
