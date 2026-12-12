@@ -215,7 +215,17 @@ nx_check_service() {
     else
         [[ ! -e /etc/conf.d/$svc && ! -L $file ]] || return 1
         if [[ -e $file ]]; then
-            [[ -f $file ]] && read -r pid < "$file" && nx_pid_matches "$pid" "$svc" || return 1
+            if [[ -f $file ]] && read -r pid < "$file"; then
+                if nx_pid_matches "$pid" "$svc"; then
+                    :
+                elif [[ ! -d $NX_RUN/openrc && $pid =~ ^[1-9][0-9]+$ && ! -e /proc/$pid ]]; then
+                    rm -f "$file" || return 1
+                else
+                    return 1
+                fi
+            else
+                return 1
+            fi
         elif [[ -d $NX_RUN/openrc ]] && rc-service "$svc" status >/dev/null 2>&1; then
             return 1
         fi
@@ -229,9 +239,14 @@ nx_guard_service() {
 nx_background() {
     local action=$1 svc=$2 pidfile="$NX_RUN/$2-$NX_ID.pid" pid cmd i
     if [[ -f $pidfile ]]; then
-        read -r pid < "$pidfile" && nx_pid_matches "$pid" "$svc" && kill -TERM "$pid" || return 1
-        for i in {1..50}; do [[ -e /proc/$pid/exe ]] || break; sleep 0.1; done
-        [[ ! -e /proc/$pid/exe ]] && rm -f "$pidfile" || return 1
+        read -r pid < "$pidfile" || return 1
+        if [[ $pid =~ ^[1-9][0-9]+$ && ! -e /proc/$pid ]]; then
+            rm -f "$pidfile" || return 1
+        else
+            nx_pid_matches "$pid" "$svc" && kill -TERM "$pid" || return 1
+            for i in {1..50}; do [[ -e /proc/$pid/exe ]] || break; sleep 0.1; done
+            [[ ! -e /proc/$pid/exe ]] && rm -f "$pidfile" || return 1
+        fi
     fi
     if [[ $action != stop ]]; then
         if [[ $svc == nexus-singbox ]] && declare -F nx_restore_hops >/dev/null 2>&1; then

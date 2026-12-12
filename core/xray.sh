@@ -117,9 +117,18 @@ upgrade_xray_binary() {
                 mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
             fi
         done
-        (( was_active )) && service_ctl start nexus-xray >/dev/null 2>&1 || true
+        local rollback_ok=1
+        if (( was_active )); then
+            if ! service_ctl start nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
+                rollback_ok=0
+            fi
+        fi
         rm -rf -- "$work"
-        ui_err "Xray-core 更新后启动失败，已自动回退到原版本。"
+        if (( rollback_ok )); then
+            ui_err "Xray-core 更新后启动失败，已自动回退到原版本。"
+        else
+            ui_err "Xray-core 更新后启动失败，已恢复旧文件但服务未能重启，请检查日志。"
+        fi
         return 1
     fi
 
@@ -189,9 +198,18 @@ upgrade_xray_geodata() {
                 mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
             fi
         done
-        (( was_active )) && service_ctl restart nexus-xray >/dev/null 2>&1 || true
+        local rollback_ok=1
+        if (( was_active )); then
+            if ! service_ctl restart nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
+                rollback_ok=0
+            fi
+        fi
         rm -rf -- "$work"
-        ui_err "Geo 规则库更新后重启失败，已自动回退到原文件。"
+        if (( rollback_ok )); then
+            ui_err "Geo 规则库更新后重启失败，已自动回退到原文件。"
+        else
+            ui_err "Geo 规则库更新后重启失败，已恢复原文件但服务未能重启，请检查日志。"
+        fi
         return 1
     fi
 
@@ -230,20 +248,28 @@ upsert_xray_inbound() {
     tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
     tmp="${tmp_dir}/config.json"
 
-    local merged=0
-    if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
+    if [[ -s "$cfg" ]]; then
+        if ! command -v jq >/dev/null 2>&1 || ! jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
+            ui_err "无法解析现有 Xray 配置，已取消操作以避免覆盖已有节点。"
+            rm -rf -- "$tmp_dir"
+            return 1
+        fi
+        local jq_ok=0
         if echo "$routing_json" | jq -e '.routing' >/dev/null 2>&1; then
             (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 '.inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds | .routing = $r.routing' \
-                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && merged=1
+                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && jq_ok=1
         else
             (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 'del(.routing) | .inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds' \
-                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && merged=1
+                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && jq_ok=1
         fi
-    fi
-
-    if (( ! merged )); then
+        if (( ! jq_ok )); then
+            ui_err "合并现有 Xray 配置失败，已保留原有节点配置。"
+            rm -rf -- "$tmp_dir"
+            return 1
+        fi
+    else
         local outbounds_block
         outbounds_block=$(build_xray_outbounds)
         (umask 077; cat > "$tmp" <<EOF

@@ -905,14 +905,15 @@ nx_reload_certs() {
 }
 
 # Upgrade legacy acme.sh Le_ReloadCmd entries to use _reload-certs without restarting services
+# Returns: 0 = migrated a legacy entry, 2 = nothing to migrate, 1 = error
 nx_migrate_acme_reloadcmd() {
     local domain="${1:-}"
     domain="$(validate_sni "$domain" 2>/dev/null || true)"
-    [[ -n "$domain" ]] || return 0
+    [[ -n "$domain" ]] || return 2
     local acme_home="${ACME_HOME:-/root/.acme.sh}"
     local reload_cmd="bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _reload-certs ${domain}"
     local enc="__ACME_BASE64__START_$(base64_encode_oneline "$reload_cmd")__ACME_BASE64__END_"
-    local conf line raw decoded tmp
+    local conf line raw decoded tmp migrated=0
     for conf in "${acme_home}/${domain}_ecc/${domain}.conf" "${acme_home}/${domain}/${domain}.conf"; do
         [[ -f "$conf" && ! -L "$conf" ]] || continue
         line=$(grep -m 1 '^Le_ReloadCmd=' "$conf" 2>/dev/null || true)
@@ -942,9 +943,12 @@ nx_migrate_acme_reloadcmd() {
                     /^Le_ReloadCmd=/ && !done { print repl; done = 1; next }
                     { print }
                 ' "$conf" > "$tmp" && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+                migrated=1
                 ;;
         esac
     done
+    (( migrated )) && return 0
+    return 2
 }
 
 issue_acme_cert() {

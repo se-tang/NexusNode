@@ -230,11 +230,24 @@ nx_reconcile_legacy() {
             [[ -d $cert_sub && ! -L $cert_sub ]] || continue
             domain=${cert_sub##*/}
             # Check receipt existence (not only pre-renewal digest) so certs already renewed
-            # by legacy acme.sh callbacks still migrate cleanly.
+            # by legacy acme.sh callbacks still migrate cleanly and refresh receipts for uninstall.
             if [[ -f "$cert_sub/cert.pem" && ! -L "$cert_sub/cert.pem" ]] &&
                [[ -f "$cert_sub/key.pem" && ! -L "$cert_sub/key.pem" ]] &&
-               [[ -e $(nx_receipt "$cert_sub/cert.pem") ]]; then
-                nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+               [[ -e $(nx_receipt "$cert_sub/cert.pem") && -e $(nx_receipt "$cert_sub/key.pem") ]]; then
+                if nx_migrate_acme_reloadcmd "$domain" 2>/dev/null; then
+                    if command -v openssl >/dev/null 2>&1 && openssl x509 -in "$cert_sub/cert.pem" -noout >/dev/null 2>&1; then
+                        if (( ! user_ready )); then
+                            ensure_nexus_user
+                            user_ready=1
+                        fi
+                        if chown "$NEXUS_USER" "$cert_sub/cert.pem" "$cert_sub/key.pem" 2>/dev/null; then
+                            chmod 644 "$cert_sub/cert.pem" 2>/dev/null || true
+                            chmod 600 "$cert_sub/key.pem" 2>/dev/null || true
+                        fi
+                        nx_record "$cert_sub/cert.pem" 2>/dev/null || true
+                        nx_record "$cert_sub/key.pem" 2>/dev/null || true
+                    fi
+                fi
             fi
         done
     fi

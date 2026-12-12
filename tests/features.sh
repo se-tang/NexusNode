@@ -145,13 +145,15 @@ chmod 644 "$NEXUS_DIR/xray/config.json"
 nx_record "$NEXUS_DIR/xray/config.json"
 legacy_cert_dir="$NEXUS_DIR/xray/certs/legacy.example.com"
 nx_directory "$legacy_cert_dir"
-printf 'cert\n' > "$legacy_cert_dir/cert.pem"
-printf 'key\n' > "$legacy_cert_dir/key.pem"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -keyout "$legacy_cert_dir/key.pem" -out "$legacy_cert_dir/cert.pem" -subj "/CN=legacy.example.com" 2>/dev/null
 chmod 644 "$legacy_cert_dir/cert.pem" "$legacy_cert_dir/key.pem"
 nx_record "$legacy_cert_dir/cert.pem"
 nx_record "$legacy_cert_dir/key.pem"
-# Simulate cert already auto-renewed by legacy acme.sh (digest no longer matches initial receipt!)
-printf 'renewed-by-legacy-acme\n' > "$legacy_cert_dir/cert.pem"
+# Simulate cert already auto-renewed by legacy acme.sh (new valid X.509 cert & key, digest changed!)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 \
+    -keyout "$legacy_cert_dir/key.pem" -out "$legacy_cert_dir/cert.pem" -subj "/CN=legacy.example.com" 2>/dev/null
+chmod 644 "$legacy_cert_dir/cert.pem" "$legacy_cert_dir/key.pem"
 mkdir -p "$ACME_HOME/legacy.example.com_ecc"
 old_b64=$(base64_encode_oneline "systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true")
 cat > "$ACME_HOME/legacy.example.com_ecc/legacy.example.com.conf" <<EOF
@@ -191,7 +193,9 @@ grep -q "chown:nexus_mock $NEXUS_DIR/xray/config.json" "$root/chown.log"
 grep -q "chown:nexus_mock $NEXUS_DIR/xray/config.json" "$root/chown.log"
 [[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
 nx_owned "$NEXUS_DIR/xray/config.json"
+# Already-renewed legacy cert must now have refreshed receipts and 600 key so uninstall succeeds!
 [[ $(stat -c %a "$legacy_cert_dir/key.pem") == "600" ]]
+nx_owned "$legacy_cert_dir/cert.pem"
 nx_owned "$legacy_cert_dir/key.pem"
 grep -q "_restore-hops" "$legacy_unit"
 nx_owned "$legacy_unit"
@@ -253,7 +257,24 @@ upsert_singbox_inbound '{"listen_port":2345}' 2345
 nx_record "$NEXUS_DIR/xray/config.json"
 nx_record "$NEXUS_DIR/sing-box/config.json"
 
-# 4. Per-node SOCKS5 routing + WARP coexistence + private IP bypass + apply_all_routing .json check
+# 3b. jq merge failure must NEVER overwrite existing inbounds!
+cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
+{"inbounds":[{"port":1001},{"port":1002}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+EOF
+chmod 600 "$NEXUS_DIR/xray/config.json"
+nx_record "$NEXUS_DIR/xray/config.json"
+reject upsert_xray_inbound '{bad-json' 1003 >/dev/null
+jq -e '(.inbounds | map(.port)) == [1001, 1002]' "$NEXUS_DIR/xray/config.json" >/dev/null
+
+cat > "$NEXUS_DIR/sing-box/config.json" <<'EOF'
+{"inbounds":[{"listen_port":1001},{"listen_port":1002}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}
+EOF
+chmod 600 "$NEXUS_DIR/sing-box/config.json"
+nx_record "$NEXUS_DIR/sing-box/config.json"
+reject upsert_singbox_inbound '{bad-json' 1003 >/dev/null
+jq -e '(.inbounds | map(.listen_port)) == [1001, 1002]' "$NEXUS_DIR/sing-box/config.json" >/dev/null
+
+# 4. Per-node SOCKS5 routing + WARP coexistence + private IP bypass + apply_all_routing .json & failure checks
 cat > "$SOCKS_CONF" <<'EOF'
 SOCKS_OUT_HOST=198.51.100.10
 SOCKS_OUT_PORT=1080
@@ -263,12 +284,22 @@ SOCKS_OUT_SCOPE=xray-vision-12345
 EOF
 nx_record "$SOCKS_CONF"
 (
-    service_ctl() { :; }
+    service_ctl() { return 0; }
+    ui_service_active() { return 0; }
     apply_all_routing >/dev/null
 )
 [[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
 nx_owned "$NEXUS_DIR/xray/config.json"
 jq -e '.routing.rules[] | select(.inboundTag == ["xray-vision-12345"] and .outboundTag == "socks-out")' "$NEXUS_DIR/xray/config.json" >/dev/null
+
+# Restart failure in apply_all_routing must fail and NOT claim success
+(
+    service_ctl() { return 1; }
+    ui_service_active() { return 1; }
+    reject apply_all_routing > "$root/route_fail.out"
+    ! grep -q "已同步更新" "$root/route_fail.out"
+    grep -q "服务重启失败" "$root/route_fail.out"
+)
 
 xjson=$(build_xray_routing_json)
 echo "$xjson" | jq -e '.routing.rules[] | select(.ip == ["geoip:private"] and .outboundTag == "direct")' >/dev/null
@@ -319,7 +350,7 @@ grep -Fxq "service_ctl:restart nexus-xray" "$root/reload.log"
 # 6. REAL-PROCESS core binary upgrade & rollback using UNMOCKED nx_guard_service / nx_pid_matches!
 # Build tiny ELF binaries when cc is available so /proc/<pid>/exe matches $NEXUS_BIN/{xray,sing-box}
 build_elf_stub() {
-    local dest=$1 ver_line=$2 check_rc=${3:-0} run_fail=${4:-0}
+    local dest=$1 ver_line=$2 check_rc=${3:-0} run_fail=${4:-0} delay_ms=${5:-0}
     if command -v cc >/dev/null 2>&1; then
         cat > "$root/stub.c" <<EOF
 #include <stdio.h>
@@ -338,6 +369,7 @@ int main(int argc, char **argv) {
         return ${check_rc};
     }
     if (argc >= 2 && strcmp(argv[1], "check") == 0) return ${check_rc};
+    if (${delay_ms} > 0) { usleep(${delay_ms} * 1000); return 1; }
     if (${run_fail}) return 1;
     for (;;) pause();
 }
@@ -374,7 +406,7 @@ if command -v cc >/dev/null 2>&1; then
     nx_guard_service nexus-xray
 fi
 
-mkdir -p "$root/dl/x190" "$root/dl/x200" "$root/dl/xbadstart"
+mkdir -p "$root/dl/x190" "$root/dl/x200" "$root/dl/xbadstart" "$root/dl/xdelay"
 build_elf_stub "$root/dl/x190/xray" "Xray 1.9.0 (test)" 0 0
 echo "geo2" > "$root/dl/x190/geoip.dat"
 echo "site2" > "$root/dl/x190/geosite.dat"
@@ -389,6 +421,12 @@ build_elf_stub "$root/dl/xbadstart/xray" "Xray 1.9.1 (test)" 0 1
 echo "geo4" > "$root/dl/xbadstart/geoip.dat"
 echo "site4" > "$root/dl/xbadstart/geosite.dat"
 (cd "$root/dl/xbadstart" && zip -q "$root/dl/xray-badstart.zip" xray geoip.dat geosite.dat)
+
+# Delayed-exit binary: survives nx_background's first 1s check, then exits at 1.4s!
+build_elf_stub "$root/dl/xdelay/xray" "Xray 1.9.2 (test)" 0 0 1400
+echo "geo5" > "$root/dl/xdelay/geoip.dat"
+echo "site5" > "$root/dl/xdelay/geosite.dat"
+(cd "$root/dl/xdelay" && zip -q "$root/dl/xray-delay.zip" xray geoip.dat geosite.dat)
 
 echo "geo-fresh" > "$root/dl/geoip.dat"
 echo "site-fresh" > "$root/dl/dlc.dat"
@@ -428,10 +466,18 @@ if command -v cc >/dev/null 2>&1; then
     [[ $(<"$NX_RUN/nexus-xray-$NX_ID.pid") == "$old_pid" ]]
     nx_guard_service nexus-xray
 
-    # 6c. Crash-on-start new binary triggers automatic rollback & restarts v1.8.0 cleanly!
+    # 6c. Crash-on-start AND delayed-exit (~1.4s) binaries BOTH roll back & restart v1.8.0 cleanly!
     mock_xray_latest="1.9.1"
     mock_xray_zip="$root/dl/xray-badstart.zip"
     reject upgrade_xray_binary >/dev/null
+    [[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
+    ui_service_active nexus-xray
+    nx_guard_service nexus-xray
+
+    mock_xray_latest="1.9.2"
+    mock_xray_zip="$root/dl/xray-delay.zip"
+    reject upgrade_xray_binary > "$root/upg_delay.out"
+    grep -q "已自动回退到原版本" "$root/upg_delay.out"
     [[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
     ui_service_active nexus-xray
     nx_guard_service nexus-xray
@@ -547,7 +593,8 @@ nx_save_link xray xhttp 23456 demo2
 sed -i 's/^SOCKS_OUT_SCOPE=.*/SOCKS_OUT_SCOPE=xray-vision-12345/' "$SOCKS_CONF"
 nx_record "$SOCKS_CONF"
 (
-    service_ctl() { :; }
+    service_ctl() { return 0; }
+    ui_service_active() { return 0; }
     nx_guard_service() { return 0; }
     nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y >/dev/null
 )

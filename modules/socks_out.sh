@@ -219,6 +219,7 @@ apply_all_routing() {
         return 0
     fi
 
+    local failed=0
     local xray_cfg="${NEXUS_DIR}/xray/config.json"
     if [[ -f "$xray_cfg" ]] && nx_owned "$xray_cfg"; then
         local patch tmp_dir tmp_x
@@ -236,15 +237,20 @@ apply_all_routing() {
             chmod 600 "$tmp_x"
             if mv -f "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg"; then
                 rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                service_ctl restart nexus-xray
-                ui_ok "已同步更新 Xray 节点出口路由"
+                if service_ctl restart nexus-xray >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-xray; then
+                    ui_ok "已同步更新 Xray 节点出口路由"
+                else
+                    ui_err "Xray 路由配置已写入，但服务重启失败，请检查日志。"
+                    failed=1
+                fi
             else
                 rm -rf -- "$tmp_dir"
-                return 1
+                failed=1
             fi
         else
             rm -rf -- "$tmp_dir"
             ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
+            failed=1
         fi
     fi
 
@@ -261,17 +267,23 @@ apply_all_routing() {
             chmod 600 "$tmp_s"
             if mv -f "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg"; then
                 rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                service_ctl restart nexus-singbox
-                ui_ok "已同步更新 sing-box 节点出口路由"
+                if service_ctl restart nexus-singbox >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-singbox; then
+                    ui_ok "已同步更新 sing-box 节点出口路由"
+                else
+                    ui_err "sing-box 路由配置已写入，但服务重启失败，请检查日志。"
+                    failed=1
+                fi
             else
                 rm -rf -- "$tmp_dir"
-                return 1
+                failed=1
             fi
         else
             rm -rf -- "$tmp_dir"
             ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
+            failed=1
         fi
     fi
+    return "$failed"
 }
 
 configure_socks_outbound() {
