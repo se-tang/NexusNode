@@ -173,7 +173,7 @@ apply_all_routing() {
     fi
 
     local xray_cfg="${NEXUS_DIR}/xray/config.json"
-    if [[ -f "$xray_cfg" ]]; then
+    if [[ -f "$xray_cfg" ]] && nx_owned "$xray_cfg"; then
         local patch tmp_x="${xray_cfg}.tmp"
         patch=$(build_xray_routing_json)
         if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
@@ -182,7 +182,7 @@ apply_all_routing() {
             jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null
         fi
         if [[ -s "$tmp_x" ]]; then
-            mv "$tmp_x" "$xray_cfg"
+            mv "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg" || return 1
             chown "${NEXUS_USER}:${NEXUS_USER}" "$xray_cfg" 2>/dev/null || true
             if "${NEXUS_BIN}/xray" run -test -c "$xray_cfg" >/dev/null 2>&1; then
                 service_ctl restart nexus-xray
@@ -196,12 +196,12 @@ apply_all_routing() {
     fi
 
     local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
-    if [[ -f "$sb_cfg" ]]; then
+    if [[ -f "$sb_cfg" ]] && nx_owned "$sb_cfg"; then
         local patch tmp_s="${sb_cfg}.tmp"
         patch=$(build_singbox_routing_json)
         jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null
         if [[ -s "$tmp_s" ]]; then
-            mv "$tmp_s" "$sb_cfg"
+            mv "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg" || return 1
             chown "${NEXUS_USER}:${NEXUS_USER}" "$sb_cfg" 2>/dev/null || true
             if "${NEXUS_BIN}/sing-box" check -c "$sb_cfg" >/dev/null 2>&1; then
                 service_ctl restart nexus-singbox
@@ -264,6 +264,7 @@ configure_socks_outbound() {
         fi
     fi
 
+    nx_available "$SOCKS_CONF" || return 1
     cat > "$SOCKS_CONF" <<EOF
 SOCKS_OUT_HOST=$(printf '%q' "$PARSED_SOCKS_HOST")
 SOCKS_OUT_PORT=$(printf '%q' "$PARSED_SOCKS_PORT")
@@ -271,13 +272,13 @@ SOCKS_OUT_USER=$(printf '%q' "$PARSED_SOCKS_USER")
 SOCKS_OUT_PASS=$(printf '%q' "$PARSED_SOCKS_PASS")
 SOCKS_OUT_SCOPE=$(printf '%q' "$scope")
 EOF
-    chmod 600 "$SOCKS_CONF"
+    chmod 600 "$SOCKS_CONF" && nx_record "$SOCKS_CONF" || return 1
     ui_ok "已保存 SOCKS5 出口: ${PARSED_SOCKS_HOST}:${PARSED_SOCKS_PORT} (作用范围: ${scope})"
     apply_all_routing
 }
 
 disable_socks_outbound() {
-    rm -f "$SOCKS_CONF"
+    nx_remove "$SOCKS_CONF" || return 1
     ui_ok "已清除 SOCKS5 出口配置。"
     apply_all_routing
 }

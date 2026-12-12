@@ -4,6 +4,8 @@
 # ==============================================================================
 
 ensure_xray_binary() {
+    local file
+    for file in "$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}; do nx_available "$file" || return 1; done
     if [[ -x "${NEXUS_BIN}/xray" ]]; then
         return 0
     fi
@@ -14,12 +16,15 @@ ensure_xray_binary() {
         x86_64|amd64)  wp_arch="64" ;;
     esac
 
+    local work
+    work=$(mktemp -d "$NX_STATE/download.XXXXXX") || return 1
     run_step "下载官方最新 Xray-core 二进制内核" "
-        curl -fsSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${wp_arch}.zip -o /tmp/xray.zip &&
-        unzip -qo /tmp/xray.zip xray geoip.dat geosite.dat -d ${NEXUS_BIN}/ &&
-        chmod +x ${NEXUS_BIN}/xray &&
-        rm -f /tmp/xray.zip
-    "
+        curl -fsSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${wp_arch}.zip -o ${work}/xray.zip &&
+        unzip -qo ${work}/xray.zip xray geoip.dat geosite.dat -d ${NEXUS_BIN}/ &&
+        chmod +x ${NEXUS_BIN}/xray
+    " || { rm -rf -- "$work"; return 1; }
+    rm -rf -- "$work"
+    for file in "$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}; do nx_record "$file" || return 1; done
 }
 
 build_xray_outbounds() {
@@ -89,9 +94,7 @@ deploy_xray_service() {
         "${NEXUS_BIN}/xray" run -test -c "${NEXUS_DIR}/xray/config.json" || true
         return 1
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xray.service 2>/dev/null; then
-        systemctl disable --now xray.service >/dev/null 2>&1 || true
-    fi
+    nx_record "$NEXUS_DIR/xray/config.json" || return 1
     open_firewall_port "$port" "tcp"
     create_service "nexus-xray" "${NEXUS_BIN}/xray run -c ${NEXUS_DIR}/xray/config.json" "NexusNode Xray Service"
 }
@@ -102,6 +105,7 @@ deploy_xray_node() {
     local port="${2:-}"
     local sni="${3:-}"
 
+    nx_guard_service nexus-xray new && nx_available "$NEXUS_DIR/xray/config.json" || return 1
     ensure_xray_binary || return 1
 
     local pub_ip url_ip uuid
@@ -405,7 +409,6 @@ EOF
             ;;
     esac
 
-    rm -f "${NEXUS_DIR}/links/xray_"*_"${port}.txt"
-    echo "$share_link" > "${NEXUS_DIR}/links/xray_${mode}_${port}.txt"
+    nx_save_link xray "$mode" "$port" "$share_link" || return 1
     ui_node_card "$title" "${TLS_DOMAIN:-$pub_ip}" "$port" "$extra" "$share_link"
 }

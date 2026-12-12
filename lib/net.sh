@@ -866,14 +866,15 @@ generate_self_signed_cert() {
     local pub_ip="${3:-}"
     local san="DNS:${domain}"
     [[ -n "$pub_ip" && "$pub_ip" != *:* ]] && san="${san},IP:${pub_ip}"
-    mkdir -p "$cert_dir"
+    nx_directory "$cert_dir" && nx_available "$cert_dir/cert.pem" && nx_available "$cert_dir/key.pem" || return 1
+    ensure_nexus_user
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
         -nodes -days 365 \
         -keyout "${cert_dir}/key.pem" \
         -out "${cert_dir}/cert.pem" \
         -subj "/CN=${domain}" \
-        -addext "subjectAltName=${san}" >/dev/null 2>&1
-    chown -R "$NEXUS_USER":"$NEXUS_USER" "$cert_dir" 2>/dev/null || true
+        -addext "subjectAltName=${san}" >/dev/null 2>&1 || return 1
+    chown "$NEXUS_USER" "$cert_dir"/{cert,key}.pem && nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
 }
 
 issue_acme_cert() {
@@ -916,15 +917,15 @@ issue_acme_cert() {
         return 1
     }
 
+    nx_directory "$cert_dir" && nx_available "$cert_dir/cert.pem" && nx_available "$cert_dir/key.pem" || return 1
     ensure_nexus_user
-    mkdir -p "$cert_dir"
     run_step "安装证书并配置自动续期重载" "
         ${acme_bin} --install-cert -d ${domain} --ecc \
             --fullchain-file ${cert_dir}/cert.pem \
             --key-file ${cert_dir}/key.pem \
             --reloadcmd 'systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true' &&
-        chown -R ${NEXUS_USER}:${NEXUS_USER} ${cert_dir}
-    "
+        chown ${NEXUS_USER} ${cert_dir}/cert.pem ${cert_dir}/key.pem
+    " && nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
 }
 
 prompt_required_domain() {
@@ -966,7 +967,6 @@ prompt_cert_for_domain() {
     if [[ "$is_cf" -eq 1 ]]; then
         local local_pub_ip
         local_pub_ip="$(get_public_ip)"
-        mkdir -p "$domain_cert_dir"
         generate_self_signed_cert "$domain_cert_dir" "$domain" "$local_pub_ip" || {
             ui_err "生成自签证书失败。"
             return 1
@@ -1013,21 +1013,25 @@ setup_hy2_port_hopping() {
     local hop_start="${hop_range%:*}"
     local hop_end="${hop_range#*:}"
 
-    local cmd=""
+    [[ $listen_port =~ ^[0-9]+$ && $hop_range =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    local table="nx_${NX_ID}_${listen_port}" record="$NX_STATE/hop-$listen_port" backend cmd
+    nx_clear_hops "$listen_port" || return 1
     if command -v nft >/dev/null 2>&1; then
-        cmd="nft add table inet nexus_hop 2>/dev/null || true; \
-             nft flush table inet nexus_hop 2>/dev/null || true; \
-             nft add chain inet nexus_hop prerouting '{ type nat hook prerouting priority dstnat; policy accept; }'; \
-             nft add rule inet nexus_hop prerouting udp dport ${hop_start}-${hop_end} redirect to :${listen_port}"
+        backend=nft
+        cmd="nft create table inet $table &&
+             nft add chain inet $table prerouting '{ type nat hook prerouting priority dstnat; policy accept; }' &&
+             nft add rule inet $table prerouting udp dport ${hop_start}-${hop_end} redirect to :${listen_port}"
     elif command -v iptables >/dev/null 2>&1; then
-        cmd="iptables -t nat -D PREROUTING -p udp --dport ${hop_start}:${hop_end} -j REDIRECT --to-ports ${listen_port} 2>/dev/null || true; \
-             iptables -t nat -A PREROUTING -p udp --dport ${hop_start}:${hop_end} -j REDIRECT --to-ports ${listen_port}; \
-             ip6tables -t nat -D PREROUTING -p udp --dport ${hop_start}:${hop_end} -j REDIRECT --to-ports ${listen_port} 2>/dev/null || true; \
-             ip6tables -t nat -A PREROUTING -p udp --dport ${hop_start}:${hop_end} -j REDIRECT --to-ports ${listen_port} 2>/dev/null || true"
+        backend=iptables
+        local args="-t nat -A PREROUTING -p udp --dport $hop_range -m comment --comment $table -j REDIRECT --to-ports $listen_port"
+        cmd="iptables $args && { ip6tables $args 2>/dev/null || true; }"
     else
         ui_warn "未检测到 nftables/iptables，跳过 UDP 端口跳跃规则。"
         return 0
     fi
-
-    run_step "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})" "$cmd" || ui_warn "端口跳跃规则下发失败（可能受限容器环境），主端口仍可正常使用。"
+    if run_step "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})" "$cmd"; then
+        printf '%s %s %s\n' "$backend" "$hop_start" "$hop_end" > "$record" && nx_record "$record"
+    else
+        ui_warn '端口跳跃规则下发失败，主端口仍可正常使用。'
+    fi
 }

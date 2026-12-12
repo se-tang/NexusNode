@@ -4,6 +4,7 @@
 # ==============================================================================
 
 ensure_singbox_binary() {
+    nx_available "$NEXUS_BIN/sing-box" || return 1
     if [[ -x "${NEXUS_BIN}/sing-box" ]] && "${NEXUS_BIN}/sing-box" version >/dev/null 2>&1; then
         return 0
     fi
@@ -22,13 +23,16 @@ ensure_singbox_binary() {
     [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && ver="1.12.12"
 
     local pkg_name="sing-box-${ver}-linux-${sb_arch}${libc_suffix}"
+    local work
+    work=$(mktemp -d "$NX_STATE/download.XXXXXX") || return 1
     run_step "下载官方 sing-box v${ver}${libc_suffix} 高性能内核" "
-        curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg_name}.tar.gz -o /tmp/sb.tar.gz &&
-        tar -xzf /tmp/sb.tar.gz -C /tmp &&
-        mv /tmp/${pkg_name}/sing-box ${NEXUS_BIN}/sing-box &&
-        chmod +x ${NEXUS_BIN}/sing-box &&
-        rm -rf /tmp/sb.tar.gz /tmp/sing-box-*
-    "
+        curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg_name}.tar.gz -o ${work}/sb.tar.gz &&
+        tar -xzf ${work}/sb.tar.gz -C ${work} &&
+        mv ${work}/${pkg_name}/sing-box ${NEXUS_BIN}/sing-box &&
+        chmod +x ${NEXUS_BIN}/sing-box
+    " || { rm -rf -- "$work"; return 1; }
+    rm -rf -- "$work"
+    nx_record "$NEXUS_BIN/sing-box"
 }
 
 build_singbox_routing() {
@@ -82,9 +86,7 @@ deploy_singbox_service() {
         "${NEXUS_BIN}/sing-box" check -c "${NEXUS_DIR}/sing-box/config.json" || true
         return 1
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box.service 2>/dev/null; then
-        systemctl disable --now sing-box.service >/dev/null 2>&1 || true
-    fi
+    nx_record "$NEXUS_DIR/sing-box/config.json" || return 1
     for p in "${protos[@]}"; do
         open_firewall_port "$port" "$p"
     done
@@ -98,6 +100,7 @@ deploy_singbox_node() {
     local hop_range="${3:-}"
     local sni="${4:-}"
 
+    nx_guard_service nexus-singbox new && nx_available "$NEXUS_DIR/sing-box/config.json" || return 1
     ensure_singbox_binary || return 1
 
     local pub_ip url_ip
@@ -122,7 +125,7 @@ deploy_singbox_node() {
     fi
 
     local cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"
-    mkdir -p "$cert_dir"
+    nx_directory "$cert_dir" || return 1
     local tag="sb-${mode}-${port}"
     local inbound_json="" share_link="" title="" extra=""
 
@@ -337,7 +340,6 @@ EOF
             ;;
     esac
 
-    rm -f "${NEXUS_DIR}/links/singbox_"*_"${port}.txt"
-    echo "$share_link" > "${NEXUS_DIR}/links/singbox_${mode}_${port}.txt"
+    nx_save_link singbox "$mode" "$port" "$share_link" || return 1
     ui_node_card "$title" "$pub_ip" "$port" "$extra" "$share_link"
 }

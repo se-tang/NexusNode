@@ -4,7 +4,6 @@
 # ==============================================================================
 
 export NEXUS_DIR="/etc/nexusnode"
-export NEXUS_BIN="/usr/local/bin"
 export NEXUS_USER="nexus"
 export INIT_SYSTEM="systemd"
 export PKG_MGR="apt"
@@ -30,9 +29,13 @@ detect_environment() {
     if ! command -v systemctl >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1; then
         export INIT_SYSTEM="openrc"
     fi
+}
 
-    mkdir -p "$NEXUS_DIR"/{xray/certs,sing-box/certs,warp,backup,links}
-    ensure_nexus_user
+nx_prepare_dirs() {
+    local dir
+    for dir in "$NEXUS_DIR" "$NEXUS_DIR"/{xray,xray/certs,sing-box,sing-box/certs,warp,backup,links}; do
+        nx_directory "$dir" || return 1
+    done
 }
 
 install_base_deps() {
@@ -70,7 +73,6 @@ ensure_nexus_user() {
             useradd -r -M -s /usr/sbin/nologin "$NEXUS_USER" 2>/dev/null || true
         fi
     fi
-    chown -R "$NEXUS_USER":"$NEXUS_USER" "$NEXUS_DIR" 2>/dev/null || true
 }
 
 open_firewall_port() {
@@ -93,10 +95,15 @@ create_service() {
     local exec_cmd="$2"
     local desc="$3"
 
+    nx_guard_service "$svc_name" new || return 1
+    [[ $exec_cmd == "$(nx_service_cmd "$svc_name")" ]] || return 1
     ensure_nexus_user
+    local unit
 
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-        cat > "/etc/systemd/system/${svc_name}.service" <<EOF
+        unit="$NX_SYSTEMD/$svc_name.service"
+        cat > "$unit" <<EOF || return 1
+# NexusNode $NX_ID
 [Unit]
 Description=${desc}
 After=network-online.target
@@ -116,17 +123,20 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
+        nx_record "$unit" || return 1
         run_step "注册并启动 ${svc_name} 沙盒守护进程" "systemctl daemon-reload && systemctl enable ${svc_name} && systemctl restart ${svc_name} && sleep 1 && systemctl is-active --quiet ${svc_name}"
     else
-        local log_dir="/var/log/nexusnode"
-        mkdir -p "$log_dir"
-        cat > "/etc/init.d/${svc_name}" <<EOF
+        local log_dir="$NX_STATE/log" log="$NX_STATE/log/$svc_name.log"
+        nx_available "$log" inode && touch "$log" && nx_record "$log" inode || return 1
+        unit="$NX_OPENRC/$svc_name"
+        cat > "$unit" <<EOF || return 1
 #!/sbin/openrc-run
+# NexusNode $NX_ID
 name="${desc}"
 command="${exec_cmd%% *}"
 command_args="${exec_cmd#* }"
 command_background=true
-pidfile="/run/${svc_name}.pid"
+pidfile="$NX_RUN/$svc_name-$NX_ID.pid"
 output_log="${log_dir}/${svc_name}.log"
 error_log="${log_dir}/${svc_name}.log"
 
@@ -135,25 +145,24 @@ depend() {
     after firewall
 }
 EOF
-        chmod +x "/etc/init.d/${svc_name}"
-        if [[ -d /run/openrc ]]; then
+        chmod +x "$unit" && nx_record "$unit" || return 1
+        if [[ -d $NX_RUN/openrc ]]; then
             run_step "注册并启动 ${svc_name} (OpenRC) 服务" "rc-update add ${svc_name} default 2>/dev/null || true; rc-service ${svc_name} restart && sleep 1 && rc-service ${svc_name} status"
         else
-            run_step "启动 ${svc_name} 后台守护进程" "pkill -f '${exec_cmd}' 2>/dev/null || true; nohup ${exec_cmd} >>${log_dir}/${svc_name}.log 2>&1 </dev/null & echo \$! > /run/${svc_name}.pid; sleep 1 && kill -0 \$(cat /run/${svc_name}.pid 2>/dev/null) 2>/dev/null"
+            nx_background restart "$svc_name"
         fi
     fi
 }
 
 service_ctl() {
-    local action="$1"
-    local svc_name="$2"
-    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-        systemctl "$action" "$svc_name" 2>/dev/null || true
-    elif [[ -d /run/openrc ]]; then
-        rc-service "$svc_name" "$action" 2>/dev/null || true
-    elif [[ "$action" == "stop" && -f "/run/${svc_name}.pid" ]]; then
-        kill "$(cat "/run/${svc_name}.pid" 2>/dev/null)" 2>/dev/null || true
-        rm -f "/run/${svc_name}.pid"
+    local action=$1 svc_name=$2
+    nx_guard_service "$svc_name" || return 1
+    if [[ $INIT_SYSTEM == systemd ]]; then
+        systemctl "$action" "$svc_name.service"
+    elif [[ -d $NX_RUN/openrc ]]; then
+        rc-service "$svc_name" "$action"
+    else
+        nx_background "$action" "$svc_name"
     fi
 }
 

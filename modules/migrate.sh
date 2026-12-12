@@ -18,10 +18,12 @@ migrate_import() {
         ui_err "找不到备份文件: $in_file"
         return 1
     fi
+    ensure_nexus_user
     run_step "恢复节点密钥、UUID 与端口配置" "
         tar -xzf ${in_file} -C / && chown -R ${NEXUS_USER}:${NEXUS_USER} ${NEXUS_DIR}
-    "
-    run_doctor "true"
+    " || return 1
+    ui_info "导入的文件未自动登记为本机安装资源。"
+    run_doctor "true" || return 1
     ui_ok "节点配置已无缝恢复！客户端仅需将服务器 IP 修改为新机器 IP 即可直接连接。"
 }
 

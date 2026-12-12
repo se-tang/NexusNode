@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Host-local receipts stay outside the portable node configuration. Never source them.
+NX_STATE=/var/lib/nexusnode
+NX_APP=/opt/NexusNode/managed
+NX_COMMANDS=/usr/local/bin
+NX_SYSTEMD=/etc/systemd/system
+NX_OPENRC=/etc/init.d
+NX_RUN=/run
+NX_SYSCTL=/etc/sysctl.d/99-nexusnode.conf
+NX_ID=''
+export NEXUS_BIN="$NX_STATE/bin"
+export NEXUS_LOG="$NX_STATE/log/install.log"
+
+nx_plain_path() {
+    [[ ! -L $1 && $(readlink -f -- "$1" 2>/dev/null) == "$1" ]]
+}
+
+nx_load_id() {
+    NX_ID=''
+    nx_plain_path "$NX_STATE" && [[ -d $NX_STATE && -O $NX_STATE ]] &&
+        nx_plain_path "$NX_STATE/owner" && [[ -f $NX_STATE/owner && -O $NX_STATE/owner ]] &&
+        nx_plain_path "$NX_STATE/receipts" && [[ -d $NX_STATE/receipts && -O $NX_STATE/receipts ]] &&
+        read -r NX_ID < "$NX_STATE/owner" && [[ $NX_ID =~ ^[0-9a-f]{32}$ ]]
+}
+
+nx_init() {
+    if [[ ! -e $NX_STATE && ! -L $NX_STATE ]]; then
+        mkdir -m 755 "$NX_STATE" && mkdir -m 700 "$NX_STATE/receipts" || return 1
+        tr -d '-' < /proc/sys/kernel/random/uuid > "$NX_STATE/owner" || return 1
+    fi
+    nx_load_id || { ui_err '安装标识缺失或异常，已保留原文件。'; return 1; }
+    nx_directory "$NEXUS_BIN" && nx_directory "$NX_STATE/log" || return 1
+    if [[ ! -e $NEXUS_LOG && ! -L $NEXUS_LOG ]]; then
+        (umask 077; set -C; : > "$NEXUS_LOG") && nx_record "$NEXUS_LOG" inode || return 1
+    fi
+    nx_owned "$NEXUS_LOG" inode
+}
+
+# Derive receipt names from caller-selected paths. No path read from a file is
+# ever fed to rm. Track inode as well as digest to recognize replaced files.
+nx_receipt() {
+    local key
+    [[ $NX_ID =~ ^[0-9a-f]{32}$ ]] || return 1
+    key=$(printf '%s' "$1" | sha256sum) || return 1
+    printf '%s/receipts/%s' "$NX_STATE" "${key%% *}"
+}
+
+nx_signature() {
+    local path=$1 kind=${2:-file} value='' inode
+    inode=$(stat -c '%d:%i' "$path") || return 1
+    case $kind in
+        link) [[ -L $path ]] && value=$(readlink "$path") || return 1 ;;
+        dir) nx_plain_path "$path" && [[ -d $path ]] || return 1 ;;
+        inode|file)
+            nx_plain_path "$path" && [[ -f $path ]] || return 1
+            if [[ $kind == file ]]; then value=$(sha256sum < "$path") || return 1; fi ;;
+        *) return 1 ;;
+    esac
+    printf '%s %s %s %s' "$NX_ID" "$kind" "$inode" "$value"
+}
+
+nx_record() {
+    local receipt sig
+    receipt=$(nx_receipt "$1") && sig=$(nx_signature "$@") || return 1
+    printf '%s\n' "$sig" > "$receipt.tmp" && mv -f "$receipt.tmp" "$receipt"
+}
+
+nx_owned() {
+    local receipt sig
+    receipt=$(nx_receipt "$1") && [[ -f $receipt && ! -L $receipt ]] &&
+        sig=$(nx_signature "$@") && [[ $(<"$receipt") == "$sig" ]]
+}
+
+nx_available() {
+    if [[ ! -e $1 && ! -L $1 ]]; then return 0; fi
+    nx_owned "$@" || { ui_warn "保留未登记或已变更的文件  $1"; return 1; }
+}
+
+nx_directory() {
+    if [[ ! -e $1 ]]; then
+        nx_plain_path "$1" && mkdir -m 755 "$1" && nx_record "$1" dir
+    else
+        nx_plain_path "$1" && [[ -d $1 ]]
+    fi
+}
+
+nx_remove() {
+    local receipt
+    receipt=$(nx_receipt "$1") || return 1
+    if [[ -e $1 || -L $1 ]]; then
+        nx_available "$@" || return 1
+        if [[ ${2:-} == dir ]]; then
+            rmdir "$1" 2>/dev/null || { ui_warn "保留非空目录  $1"; return 1; }
+        else
+            rm -f -- "$1" || return 1
+        fi
+    fi
+    rm -f -- "$receipt"
+}
+
+nx_register_commands() {
+    local alias dest=$1/nexus.sh
+    for alias in "$NX_COMMANDS/nexus" "$NX_COMMANDS/nx"; do
+        if [[ ! -e $alias && ! -L $alias ]]; then
+            ln -s "$dest" "$alias" && nx_record "$alias" link || return 1
+        elif ! nx_owned "$alias" link; then
+            ui_warn "保留现有命令  $alias"
+            ui_warn "该命令可能仍调用旧版，卸载请使用 bash $dest uninstall"
+        fi
+    done
+}
+
+nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net}.sh core/{xray,singbox}.sh modules/{doctor,migrate,socks_out,warp}.sh)
+
+nx_install_app() {
+    local src=$1 rel
+    nx_init || return 1
+    nx_directory "${NX_APP%/*}" && nx_directory "$NX_APP" || return 1
+    for rel in lib core modules; do nx_directory "$NX_APP/$rel" || return 1; done
+    for rel in "${nx_app_files[@]}" .version; do
+        [[ -f $src/$rel && ! -L $src/$rel ]] && nx_available "$NX_APP/$rel" || return 1
+    done
+    for rel in "${nx_app_files[@]}" .version; do
+        install -m 755 "$src/$rel" "$NX_APP/$rel" && nx_record "$NX_APP/$rel" || return 1
+    done
+}
+
+nx_service_cmd() {
+    case $1 in
+        nexus-xray) echo "$NEXUS_BIN/xray run -c $NEXUS_DIR/xray/config.json" ;;
+        nexus-singbox) echo "$NEXUS_BIN/sing-box run -c $NEXUS_DIR/sing-box/config.json" ;;
+        nexus-warp) echo "$NEXUS_BIN/wireproxy -c $NEXUS_DIR/warp/wireproxy.conf" ;;
+        *) return 1 ;;
+    esac
+}
+
+nx_pid_matches() {
+    local pid=$1 cmd args
+    [[ $pid =~ ^[1-9][0-9]+$ ]] && cmd=$(nx_service_cmd "$2") || return 1
+    [[ $(readlink "/proc/$pid/exe") == "${cmd%% *}" ]] && nx_owned "${cmd%% *}" || return 1
+    args=$(tr '\0' ' ' < "/proc/$pid/cmdline") && [[ $args == "$cmd " ]]
+}
+
+# Check the live manager too. A local unit can be shadowed, modified or
+# replaced by a drop-in even if the original file is still on disk.
+nx_check_service() {
+    local svc=$1 mode=${2:-existing} unit other pid='' file fragment overrides reload
+    nx_service_cmd "$svc" >/dev/null || return 1
+    unit="$NX_SYSTEMD/$svc.service"; other="$NX_OPENRC/$svc"
+    if [[ $INIT_SYSTEM != systemd ]]; then unit="$NX_OPENRC/$svc"; other="$NX_SYSTEMD/$svc.service"; fi
+    [[ ! -e $other && ! -L $other ]] || return 1
+    file="$NX_RUN/$svc-$NX_ID.pid"
+    if [[ ! -e $unit && ! -L $unit ]]; then
+        [[ $mode == new && ! -e $file && ! -L $file && ! -e $NX_RUN/$svc.pid ]] || return 1
+        if [[ $INIT_SYSTEM == systemd ]]; then
+            [[ ! -d $NX_SYSTEMD/$svc.service.d && ! -d $NX_RUN/systemd/system/$svc.service.d ]] || return 1
+            [[ $(systemctl show "$svc.service" -p LoadState --value 2>/dev/null) == not-found ]] || return 1
+            # Some systemd versions return nonzero for properties of a missing unit.
+            overrides=$(systemctl show "$svc.service" -p DropInPaths --value 2>/dev/null) || true
+            [[ -z $overrides ]] || return 1
+        else
+            [[ ! -e /etc/conf.d/$svc ]] || return 1
+        fi
+        return 0
+    fi
+    nx_owned "$unit" && grep -Fxq "# NexusNode $NX_ID" "$unit" || return 1
+    if [[ $INIT_SYSTEM == systemd ]]; then
+        fragment=$(systemctl show "$svc.service" -p FragmentPath --value) &&
+        overrides=$(systemctl show "$svc.service" -p DropInPaths --value) &&
+        reload=$(systemctl show "$svc.service" -p NeedDaemonReload --value) &&
+        pid=$(systemctl show "$svc.service" -p MainPID --value) || return 1
+        [[ $fragment == "$unit" && -z $overrides && $reload == no ]] || return 1
+        [[ $pid == 0 ]] || nx_pid_matches "$pid" "$svc"
+    else
+        [[ ! -e /etc/conf.d/$svc && ! -L $file ]] || return 1
+        if [[ -e $file ]]; then
+            [[ -f $file ]] && read -r pid < "$file" && nx_pid_matches "$pid" "$svc" || return 1
+        elif [[ -d $NX_RUN/openrc ]] && rc-service "$svc" status >/dev/null 2>&1; then
+            return 1
+        fi
+    fi
+}
+
+nx_guard_service() {
+    nx_check_service "$@" || { ui_warn "无法确认服务归属，已跳过  $1"; return 1; }
+}
+
+nx_background() {
+    local action=$1 svc=$2 pidfile="$NX_RUN/$2-$NX_ID.pid" pid cmd i
+    if [[ -f $pidfile ]]; then
+        read -r pid < "$pidfile" && nx_pid_matches "$pid" "$svc" && kill -TERM "$pid" || return 1
+        for i in {1..50}; do [[ -e /proc/$pid/exe ]] || break; sleep 0.1; done
+        [[ ! -e /proc/$pid/exe ]] && rm -f "$pidfile" || return 1
+    fi
+    if [[ $action != stop ]]; then
+        cmd=$(nx_service_cmd "$svc") || return 1
+        local -a args
+        read -ra args <<< "$cmd"
+        nohup "${args[@]}" >> "$NX_STATE/log/$svc.log" 2>&1 </dev/null &
+        pid=$!
+        echo "$pid" > "$pidfile"
+        sleep 1
+        nx_pid_matches "$pid" "$svc"
+    fi
+}
+
+nx_save_link() {
+    local key=$1 mode=$2 port=$3 link=$4 old file="$NEXUS_DIR/links/${1}_${2}_${3}.txt"
+    [[ $key =~ ^(xray|singbox)$ && $mode =~ ^[a-z0-9-]+$ && $port =~ ^[0-9]+$ ]] || return 1
+    nx_available "$file" || return 1
+    (umask 077; printf '%s\n' "$link" > "$file") && nx_record "$file" || return 1
+    for old in "$NEXUS_DIR/links/${key}_"*"_$port.txt"; do
+        if [[ $old != "$file" ]] && nx_owned "$old"; then nx_remove "$old" || return 1; fi
+    done
+}

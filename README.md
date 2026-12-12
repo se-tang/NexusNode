@@ -106,6 +106,16 @@ nexus links                                 # 汇总打印当前所有已部署�
 
 ---
 
+## 🛡️ 卸载与共存
+
+新版将 Xray、sing-box、wgcf 和 wireproxy 放在 `/var/lib/nexusnode/bin`。每台主机有独立的安装标识，文件登记保存在 `/var/lib/nexusnode/receipts`，不随节点配置备份迁移。
+
+- 面板中选择 `4` 可管理节点、卸载单个内核，选择 `5` 可卸载整个项目。删除最后一个节点或卸载时默认取消。
+- 新版 CLI 的 `nexus rm xray`、`nexus rm singbox`、`nexus uninstall` 直接执行，适合自动化调用。遇到归属冲突或部分清理失败时返回非零状态。
+- 清理只处理已登记并通过校验的文件和服务。系统账户、共享依赖、外部备份、公共防火墙设置以及未登记的文件会保留。已应用的系统参数不会自动回滚。
+
+> **从旧版升级时**，先用 `type -a nx nexus` 和 `readlink -f` 核对快捷命令。旧命令可能仍指向会批量停止同名进程的旧脚本。新版引导安装的入口是 `/opt/NexusNode/managed/nexus.sh`。旧版服务、手动修改和导入的文件不会被自动认领。发生冲突时请先备份并核对归属，勿使用旧脚本卸载。
+
 ## 📁 项目结构
 
 ```text
@@ -116,7 +126,9 @@ NexusNode/
 │   ├── xray.sh       # Xray-core 6 协议部署与 WARP 路由注入
 │   └── singbox.sh    # sing-box 6 协议部署、端口跳跃与 WARP 路由注入
 ├── lib/
-│   ├── ui.sh         # 零噪旋转任务引擎与卡片 UI
+│   ├── ui.sh         # 双核终端面板与任务反馈
+│   ├── ownership.sh  # 安装标识、文件登记、服务与进程归属
+│   ├── cleanup.sh    # 单节点、单内核与完整卸载
 │   ├── env.sh        # systemd / OpenRC 沙盒、防火墙与双栈 IP
 │   └── net.sh        # TLS 1.3+H2 SNI 测速、域名探测、acme.sh 与 port hopping
 ├── modules/

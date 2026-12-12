@@ -3,25 +3,30 @@
 # NexusNode UI & Silent Task Engine (Zero-Noise TUI)
 # ==============================================================================
 
-export NEXUS_LOG="/var/log/nexusnode/install.log"
-mkdir -p "$(dirname "$NEXUS_LOG")" 2>/dev/null || export NEXUS_LOG="/tmp/nexusnode_install.log"
+# Keep the user's terminal background and font. Color is optional.
+C_RESET='' C_BOLD='' C_DIM='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED=''
+C_KEY='' C_VKEY='' C_GRAY='' C_PURPLE='' C_RULE='' C_CLEAR_LINE=''
+if [[ -t 1 && ${TERM:-} != dumb ]]; then
+    C_CLEAR_LINE=$'\r\033[K'
+    if [[ -z ${NO_COLOR:-} ]]; then
+        C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m'
+        case "${TERM:-}:${COLORTERM:-}" in
+            *256color*|*:truecolor|*:24bit)
+                C_PURPLE=$'\033[38;5;141m' C_CYAN=$'\033[38;5;80m'
+                C_GREEN=$'\033[38;5;121m' C_YELLOW=$'\033[38;5;221m' C_RED=$'\033[38;5;203m'
+                C_KEY=$'\033[38;5;17;48;5;80m' C_VKEY=$'\033[38;5;17;48;5;141m'
+                C_GRAY=$'\033[38;5;110m' C_RULE=$'\033[38;5;61m' ;;
+            *)
+                C_PURPLE=$'\033[35m' C_CYAN=$'\033[36m' C_GREEN=$'\033[32m'
+                C_YELLOW=$'\033[33m' C_RED=$'\033[31m' C_GRAY=$C_DIM C_RULE=$C_DIM ;;
+        esac
+    fi
+fi
 
-# Colors & ANSI Escapes
-readonly C_RESET="\033[0m"
-readonly C_BOLD="\033[1m"
-readonly C_DIM="\033[2m"
-readonly C_CYAN="\033[38;5;51m"
-readonly C_GREEN="\033[38;5;46m"
-readonly C_YELLOW="\033[38;5;226m"
-readonly C_RED="\033[38;5;196m"
-readonly C_GRAY="\033[38;5;245m"
-readonly C_PURPLE="\033[38;5;141m"
-readonly C_CLEAR_LINE="\r\033[K"
-
-ui_info()  { printf "${C_CYAN}ℹ${C_RESET} %s\n" "$1"; }
-ui_ok()    { printf "${C_GREEN}✔${C_RESET} %s\n" "$1"; }
-ui_warn()  { printf "${C_YELLOW}⚠${C_RESET} %s\n" "$1"; }
-ui_err()   { printf "${C_RED}✖${C_RESET} %s\n" "$1"; }
+ui_info()  { printf '  %s›%s %s\n' "$C_CYAN" "$C_RESET" "$1"; }
+ui_ok()    { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+ui_warn()  { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
+ui_err()   { printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$1"; }
 
 # Silent Task Runner with Braille Spinner
 # Usage: run_step "Installing dependencies..." "apt-get update && apt-get install -y curl jq"
@@ -35,162 +40,196 @@ run_step() {
     bash -c "$cmd" >> "$NEXUS_LOG" 2>&1 &
     pid=$!
 
-    tput civis 2>/dev/null || true
-    while kill -0 "$pid" 2>/dev/null; do
-        printf "${C_CLEAR_LINE}${C_CYAN}%s${C_RESET} %s" "${frames[i]}" "$msg"
-        i=$(( (i + 1) % ${#frames[@]} ))
-        sleep 0.08
-    done
-    wait "$pid"
-    local exit_code=$?
-    tput cnorm 2>/dev/null || true
-
-    if [[ $exit_code -eq 0 ]]; then
-        printf "${C_CLEAR_LINE}${C_GREEN}✔${C_RESET} %s\n" "$msg"
-        return 0
+    if [[ -n $C_CLEAR_LINE ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '%s  %s%s%s %s' "$C_CLEAR_LINE" "$C_CYAN" "${frames[i]}" "$C_RESET" "$msg"
+            i=$(( (i + 1) % ${#frames[@]} ))
+            sleep 0.08
+        done
+        printf '%s' "$C_CLEAR_LINE"
+    fi
+    local exit_code=0
+    wait "$pid" || exit_code=$?
+    if (( exit_code == 0 )); then
+        ui_ok "$msg"
     else
-        printf "${C_CLEAR_LINE}${C_RED}✖${C_RESET} %s ${C_DIM}(失败，退出码: %d)${C_RESET}\n" "$msg" "$exit_code"
-        printf "${C_YELLOW}┌── 错误日志摘要 (%s) ──────────────────────────${C_RESET}\n" "$NEXUS_LOG"
-        tail -n 12 "$NEXUS_LOG" | sed 's/^/│ /'
-        printf "${C_YELLOW}└─────────────────────────────────────────────────────────────${C_RESET}\n"
-        return $exit_code
+        ui_err "$msg  ·  退出码 $exit_code"
+        ui_layout
+        ui_rule
+        printf '  %s错误日志%s  %s\n\n' "$C_YELLOW" "$C_RESET" "$NEXUS_LOG"
+        tail -n 12 "$NEXUS_LOG" | sed 's/^/  /'
+        ui_rule
+        return "$exit_code"
     fi
 }
 
-# Clean Prompt Input with Default/Random Label
+# Leave wrapped prompts in place. Do not repeat sensitive input or defaults.
 # Usage: ui_ask "监听端口" "443" PORT_VAR [默认|随机]
 ui_ask() {
-    local prompt_text="$1"
-    local default_val="$2"
-    local __resultvar="$3"
-    local tag="${4:-默认}"
-    local input_val=""
-
-    if [[ -n "$default_val" ]]; then
-        printf "${C_PURPLE}❯${C_RESET} %s ${C_GRAY}[%s: %s]${C_RESET}: " "$prompt_text" "$tag" "$default_val"
+    local prompt_text=$1 default_val=$2 __resultvar=$3 tag=${4:-默认}
+    local input_val='' hidden=0
+    case "$__resultvar" in password|raw_input) hidden=1 ;; esac
+    printf '  %s❯%s %s  ' "$C_CYAN" "$C_RESET" "$prompt_text"
+    if (( hidden )); then
+        if [[ -n $default_val ]]; then
+            printf '%s回车使用%s值 · %s' "$C_GRAY" "$tag" "$C_RESET"
+        fi
+        printf '%s输入隐藏%s  ' "$C_GRAY" "$C_RESET"
+        read -rs input_val || exit 0
+        printf '\n'
     else
-        printf "${C_PURPLE}❯${C_RESET} %s: " "$prompt_text"
+        if [[ -n $default_val ]]; then
+            printf '%s%s %s%s  ' "$C_GRAY" "$tag" "$default_val" "$C_RESET"
+        fi
+        read -r input_val || exit 0
+        if [[ ! -t 0 || ! -t 1 ]]; then printf '\n'; fi
     fi
-    read -r input_val
-    if [[ -z "$input_val" ]]; then
-        input_val="$default_val"
+    printf -v "$__resultvar" '%s' "${input_val:-$default_val}"
+}
+
+# Shared grid. All left labels are ASCII or full-width Chinese characters.
+ui_layout() {
+    local rows cols=''
+    if [[ -t 1 ]]; then
+        read -r rows cols < <(stty size 2>/dev/null </dev/tty) || cols=''
     fi
-    # Move cursor up 1 line and overwrite with clean confirmed summary
-    printf "\033[1A${C_CLEAR_LINE}${C_GREEN}✔${C_RESET} %s: ${C_BOLD}%s${C_RESET}\n" "$prompt_text" "$input_val"
-    eval "$__resultvar=\"\$input_val\""
+    [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=${COLUMNS:-80}
+    [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
+    UI_WIDTH=$((cols - 4))
+    (( UI_WIDTH > 70 )) && UI_WIDTH=70
+    (( UI_WIDTH < 1 )) && UI_WIDTH=1
+    UI_COL=$((UI_WIDTH / 2))
+    UI_WIDE=$((UI_WIDTH >= 60))
 }
 
-# Compute terminal display width reliably across UTF-8 & C/BusyBox locales (ASCII=1, CJK=2)
-display_width() {
-    local LC_ALL=C
-    local plain ascii_only total_bytes ascii_bytes non_ascii_bytes
-    plain=$(printf '%b' "$1" | sed -E $'s/\x1b\\[[0-9;]*m//g')
-    total_bytes=${#plain}
-    ascii_only=$(printf '%s' "$plain" | tr -d '\200-\377')
-    ascii_bytes=${#ascii_only}
-    non_ascii_bytes=$(( total_bytes - ascii_bytes ))
-    printf '%s' "$(( ascii_bytes + (non_ascii_bytes * 2 / 3) ))"
+ui_rule() {
+    local bar
+    printf -v bar '%*s' "${UI_WIDTH:-68}" ''
+    printf '  %s%s%s\n' "$C_RULE" "${bar// /─}" "$C_RESET"
 }
 
-ui_box_line() {
-    local content="$1"
-    local inner_width=58
-    local w pad
-    w=$(display_width "$content")
-    pad=$(( inner_width - w ))
-    (( pad < 0 )) && pad=0
-    printf "${C_CYAN}│${C_RESET}%b%*s${C_CYAN}│${C_RESET}\n" "$content" "$pad" ""
-}
-
-ui_box_center() {
-    local content="$1"
-    local inner_width=58
-    local w left_pad right_pad
-    w=$(display_width "$content")
-    left_pad=$(( (inner_width - w) / 2 ))
-    (( left_pad < 0 )) && left_pad=0
-    right_pad=$(( inner_width - w - left_pad ))
-    (( right_pad < 0 )) && right_pad=0
-    printf "${C_CYAN}│${C_RESET}%*s%b%*s${C_CYAN}│${C_RESET}\n" "$left_pad" "" "$content" "$right_pad" ""
-}
-
-ui_box_kv_row() {
-    local l_key="$1" l_val="$2" r_key="$3" r_val="$4"
-    local l_val_w l_pad
-    l_val_w=$(display_width "$l_val")
-    l_pad=$(( 15 - l_val_w ))
-    (( l_pad < 0 )) && l_pad=0
-    ui_box_line "$(printf '    %s : %b%*s  %s : %b' "$l_key" "$l_val" "$l_pad" "" "$r_key" "$r_val")"
-}
-
-svc_status_badge() {
-    local svc="$1"
-    if (command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${svc}.service" 2>/dev/null) || \
-       (command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1) || \
-       ([[ -f "/run/${svc}.pid" ]] && kill -0 "$(cat "/run/${svc}.pid" 2>/dev/null)" 2>/dev/null); then
-        printf "${C_GREEN}运行中${C_RESET}"
-    else
-        printf "${C_GRAY}未启用${C_RESET}"
+ui_title() {
+    ui_layout
+    [[ -n $C_CLEAR_LINE ]] && clear 2>/dev/null || true
+    printf '\n  %s%sNexus%sNode%s' "$C_BOLD" "$C_PURPLE" "$C_CYAN" "$C_RESET"
+    if [[ -n ${1:-} ]]; then
+        printf '  %s┄┄%s  %s%s%s\n' "$C_RULE" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"
+        printf '  %s━━━━━%s━━━━%s\n\n' "$C_PURPLE" "$C_CYAN" "$C_RESET"
     fi
 }
 
-# Header Banner
-ui_header() {
-    clear
-    local os_info arch_info kernel_ver warp_status xray_status sb_status socks_status
-    os_info=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 \
-        | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//' || uname -s)
-    [[ -z "$os_info" ]] && os_info="$(uname -s)"
-    (( ${#os_info} > 15 )) && os_info="${os_info:0:15}"
+ui_key() {
+    local color=${C_KEY:-$C_CYAN}
+    case ${2:-} in
+        default) color=${C_VKEY:-$C_PURPLE} ;;
+        danger) printf '%s %s %s' "$C_RED" "$1" "$C_RESET"; return ;;
+    esac
+    printf '%s %s %s' "$color" "$1" "$C_RESET"
+}
 
-    arch_info="$(uname -m 2>/dev/null || echo unknown)"
-    kernel_ver="$(uname -r | cut -d'-' -f1)"
-    (( ${#kernel_ver} > 15 )) && kernel_ver="$(printf '%s' "$kernel_ver" | cut -d'+' -f1)"
-    (( ${#kernel_ver} > 15 )) && kernel_ver="${kernel_ver:0:15}"
-
-    warp_status="${C_GRAY}未启用${C_RESET}"
-    if ss -tlpn 2>/dev/null | grep -q '127.0.0.1:40000'; then
-        warp_status="${C_GREEN}已分流 :40000${C_RESET}"
-    fi
-    xray_status=$(svc_status_badge "nexus-xray")
-    sb_status=$(svc_status_badge "nexus-singbox")
-
-    socks_status="${C_GRAY}未启用${C_RESET}"
-    if [[ -f "${NEXUS_DIR:-/etc/nexusnode}/socks_outbound.conf" ]]; then
-        local SOCKS_OUT_HOST="" SOCKS_OUT_PORT="" SOCKS_OUT_SCOPE=""
-        source "${NEXUS_DIR:-/etc/nexusnode}/socks_outbound.conf" 2>/dev/null || true
-        if [[ -n "$SOCKS_OUT_HOST" ]]; then
-            local socks_addr="${SOCKS_OUT_HOST}:${SOCKS_OUT_PORT}"
-            if (( ${#socks_addr} > 13 )); then
-                socks_addr="已启用 :${SOCKS_OUT_PORT}"
-            fi
-            socks_status="${C_GREEN}${socks_addr}${C_RESET}"
+# One keyboard shortcut per line, optional wide-screen annotation.
+ui_option() {
+    local key=$1 label=$2 hint=${3:-}
+    printf '  '
+    ui_key "$key" "${4:-}"
+    printf '  %s' "$label"
+    if (( UI_WIDE )) && [[ -n $hint ]]; then
+        # Replace the single-cell separator before counting CJK bytes.
+        label=${label//·/.}
+        local LC_ALL=C ascii width
+        ascii=${label//[! -~]/}
+        width=$((5 + ${#ascii} + (${#label} - ${#ascii}) * 2 / 3))
+        if (( width < UI_COL )); then
+            printf '%*s%s%s%s' "$((UI_COL - width))" '' "$C_GRAY" "$hint" "$C_RESET"
         fi
     fi
-
-    printf "${C_CYAN}╭──────────────────────────────────────────────────────────╮${C_RESET}\n"
-    ui_box_center "${C_BOLD}NexusNode v2.0${C_RESET} ${C_CYAN}::${C_RESET} 极简零噪多内核代理部署与运维引擎"
-    printf "${C_CYAN}├──────────────────────────────────────────────────────────┤${C_RESET}\n"
-    ui_box_kv_row "系统环境" "${os_info}"      "系统架构" "${arch_info}"
-    ui_box_kv_row "内核版本" "${kernel_ver}"   "服务管理" "${INIT_SYSTEM:-systemd}"
-    ui_box_kv_row "Xray状态" "${xray_status}"  "sing-box" "${sb_status}"
-    ui_box_kv_row "WARP状态" "${warp_status}"  "代理出口" "${socks_status}"
-    printf "${C_CYAN}╰──────────────────────────────────────────────────────────╯${C_RESET}\n"
+    printf '\n'
 }
 
-# Print Node Card
-ui_node_card() {
-    local title="$1"
-    local addr="$2"
-    local port="$3"
-    local extra="$4"
-    local link="$5"
+ui_menu_read() {
+    local reply
+    local hint="回车选 $1    0 ${3:-返回}"
+    [[ $1 == 0 ]] && hint='回车或 0 返回'
+    printf '\n  %s%s%s\n  %s%snx %s›%s ' "$C_GRAY" "$hint" "$C_RESET" "$C_BOLD" "$C_PURPLE" "$C_CYAN" "$C_RESET"
+    read -r reply || exit 0
+    printf -v "$2" '%s' "${reply:-$1}"
+}
 
-    printf "\n${C_GREEN}╭── 节点部署完成: %-40s ╮${C_RESET}\n" "$title"
-    printf "${C_GREEN}│${C_RESET} 服务器地址 : ${C_BOLD}%s${C_RESET}\n" "$addr"
-    printf "${C_GREEN}│${C_RESET} 监听端口   : ${C_BOLD}%s${C_RESET}\n" "$port"
-    [[ -n "$extra" ]] && printf "${C_GREEN}│${C_RESET} 附加信息   : %s\n" "$extra"
-    printf "${C_GREEN}├──────────────────────────────────────────────────────────┤${C_RESET}\n"
-    printf "${C_CYAN}%s${C_RESET}\n" "$link"
-    printf "${C_GREEN}╰──────────────────────────────────────────────────────────╯${C_RESET}\n\n"
+ui_pause() {
+    printf '\n  %s❯%s 按回车返回  ' "$C_CYAN" "$C_RESET"
+    read -r _ || exit 0
+}
+
+ui_service_active() {
+    local svc=$1 pidfile="${NX_RUN:-/run}/$1-${NX_ID:-}.pid"
+    (command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc.service" 2>/dev/null) ||
+    (command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1) ||
+    ([[ -f $pidfile ]] && nx_pid_matches "$(<"$pidfile")" "$svc")
+}
+
+# Two linked engine lanes. A phone keeps both shortcuts and state on one line each.
+ui_engines() {
+    local x=$1 sb=$2 xn=$3 sn=$4 half=$(((UI_WIDTH-4)/2)) rule gap
+    local a=$C_PURPLE b=$C_CYAN r=$C_RESET
+    if (( ! UI_WIDE )); then
+        printf '  '; ui_key 1 default; printf '  %sXray-core%s  %s   %d 节点\n' "$a" "$r" "$x" "$xn"
+        printf '  '; ui_key 2; printf '  %ssing-box%s   %s   %d 节点\n' "$b" "$r" "$sb" "$sn"
+        return
+    fi
+    printf -v rule '%*s' "$((half-2))" ''
+    local left right
+    gap=$(((half-3)/2))
+    printf -v left '%*s' "$gap" ''; printf -v right '%*s' "$((half-3-gap))" ''
+    rule=${rule// /─}
+    printf '  %s╭%s╮    %s╭%s╮%s\n' "$a" "$rule" "$b" "$rule" "$r"
+    printf '  %s│%s  ' "$a" "$r"; ui_key 1 default
+    printf '  %s%sXray-core%s%*s%s│    %s│%s  ' "$a" "$C_BOLD" "$r" "$((half-18))" '' "$a" "$b" "$r"
+    ui_key 2
+    printf '  %s%ssing-box%s%*s%s│%s\n' "$b" "$C_BOLD" "$r" "$((half-17))" '' "$b" "$r"
+    printf '  %s│%s  %s%*s%3d 个节点  %s│    %s│%s  %s%*s%3d 个节点  %s│%s\n' \
+        "$a" "$r" "$x" "$((half-24))" '' "$xn" "$a" "$b" "$r" "$sb" "$((half-24))" '' "$sn" "$b" "$r"
+    printf '  %s│  %sVLESS  XHTTP  Trojan%*s%s│    %s│  %sHy2  TUIC  AnyTLS  SS%*s%s│%s\n' \
+        "$a" "$C_GRAY" "$((half-24))" '' "$a" "$b" "$C_GRAY" "$((half-25))" '' "$b" "$r"
+    printf '  %s╰%s┬%s╯    %s╰%s┬%s╯%s\n' "$a" "${left// /─}" "${right// /─}" "$b" "${left// /─}" "${right// /─}" "$r"
+    printf -v left '%*s' "$((half/2+1))" ''; printf -v right '%*s' "$((half+3-half/2-1))" ''
+    printf '  %*s%s╰%s%s%s╯%s\n' "$((gap+1))" '' "$a" "${left// /─}" "$b" "${right// /─}" "$r"
+}
+
+ui_header() {
+    local x="${C_GRAY}○ 未运行${C_RESET}"
+    local sb=$x
+    local active=0 xn=0 sn=0 file summary os arch kernel
+    local warp='未运行' socks='未配置'
+    ui_title
+    if ui_service_active nexus-xray; then x="${C_GREEN}● 运行中${C_RESET}"; active=1; fi
+    if ui_service_active nexus-singbox; then sb="${C_GREEN}● 运行中${C_RESET}"; active=$((active+1)); fi
+    for file in "$NEXUS_DIR/links/"*.txt; do
+        [[ -s $file && ! -L $file ]] || continue
+        case ${file##*/} in xray_*) xn=$((xn+1)) ;; singbox_*) sn=$((sn+1)) ;; esac
+    done
+    case $active in
+        2) summary="${C_GREEN}双核运行" ;;
+        1) summary="${C_CYAN}单核运行" ;;
+        0) summary="${C_YELLOW}暂未运行" ;;
+    esac
+    printf '%*s%s%s  %s%d 节点%s\n' "$((UI_WIDTH-26))" '' "$summary" "$C_RESET" "$C_GRAY" "$((xn+sn))" "$C_RESET"
+    os=$(sed -nE 's/^PRETTY_NAME="?([^"]*)"?$/\1/p' /etc/os-release 2>/dev/null | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//')
+    arch=$(uname -m); kernel=$(uname -r | cut -d- -f1)
+    printf '  %s%.16s  /  %s' "$C_GRAY" "${os:-Linux}" "$arch"
+    if (( UI_WIDE )); then printf '  /  Linux %.10s  /  %s' "$kernel" "${INIT_SYSTEM:-systemd}"; fi
+    printf '%s\n\n  %s部署节点%s\n' "$C_RESET" "$C_BOLD" "$C_RESET"
+    ui_engines "$x" "$sb" "$xn" "$sn"
+    if ui_service_active nexus-warp; then warp="${C_GREEN}运行中${C_RESET}"; fi
+    if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}已配置${C_RESET}"; fi
+    printf '  %*s%sWARP  %s%s    %sSOCKS5  %s%s\n\n' "$(( (UI_WIDTH-30)/2 ))" '' "$C_GRAY" "$warp" "$C_RESET" "$C_GRAY" "$socks" "$C_RESET"
+}
+
+ui_node_card() {
+    local title=$1 addr=$2 port=$3 extra=$4 link=$5
+    ui_layout
+    printf '\n  %s✓ 部署完成%s  %s%s%s\n' "$C_GREEN" "$C_RESET" "$C_BOLD" "$title" "$C_RESET"
+    ui_rule
+    printf '  %s服务地址  %s%s\n  %s监听端口  %s%s\n' "$C_GRAY" "$C_RESET" "$addr" "$C_GRAY" "$C_RESET" "$port"
+    [[ -z $extra ]] || printf '  %s附加信息  %s%s\n' "$C_GRAY" "$C_RESET" "$extra"
+    printf '\n  %s节点链接%s\n%s%s%s\n\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$link" "$C_RESET"
 }
