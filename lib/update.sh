@@ -206,16 +206,33 @@ pu_start() {
     if [[ -z $PU_PID && $PU_AUTO == on ]]; then pu_install auto; fi
 }
 
+# Keep the version and product on the same grid. Count terminal cells before color.
 pu_line() {
-    local label=版本管理
-    (( ! PU_AVAILABLE )) || label=查看更新
-    printf '  %s面板 v%s%s  %s%s%s' "$PU_DIM" "$PANEL_VERSION" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
-    if (( $1 >= 52 )); then
-        local LC_ALL=C text=$PU_STATUS ascii width
-        ascii=${text//[! -~]/}
-        width=$((8 + ${#PANEL_VERSION} + ${#ascii} + (${#text} - ${#ascii}) * 2 / 3))
-        printf '%*s%s[U]%s %s\n' "$(( $1 - width - 12 ))" '' "$PU_ACCENT" "$PU_END" "$label"
-    else printf '  %s[U]%s\n' "$PU_ACCENT" "$PU_END"; fi
+    local width=$1 col=${2:-0} status=$PU_STATUS label=版本管理 mark=○
+    local version="面板 v$PANEL_VERSION" gap=$((6 - ${#PANEL_VERSION}))
+    if (( gap < 1 )); then version="v$PANEL_VERSION"; gap=$((gap + 5)); fi
+    if (( gap < 1 )); then version=面板; gap=8; fi
+    if (( PU_AVAILABLE )); then label=查看更新; mark=↑
+    elif [[ $status == 已是最新 || $status == 更新完成 ]]; then mark=●; fi
+
+    # Status strings contain ASCII, full-width Chinese and a single-cell ellipsis.
+    local LC_ALL=C text=${status//…/.} ascii used
+    ascii=${text//[! -~]/}
+    used=$((14 + ${#ascii} + (${#text} - ${#ascii}) * 2 / 3))
+    if (( (col && used + 2 > col) || used + 5 > width )); then
+        case $status in
+            可更新至*|有新修订*) status=发现新版; used=22 ;;
+        esac
+    fi
+    printf '  %s%s%s%*s%s%s %s%s' "$PU_DIM" "$version" "$PU_END" "$gap" '' "$PU_COLOR" "$mark" "$status" "$PU_END"
+    if (( col > 0 )); then
+        (( col >= used + 2 )) || col=$((used + 2))
+        printf '%*s%s[U]%s %s\n' "$((col - used))" '' "$PU_ACCENT" "$PU_END" "$label"
+    elif (( used + 5 <= width )); then
+        printf '%*s%s[U]%s\n' "$((width - used - 3))" '' "$PU_ACCENT" "$PU_END"
+    else
+        printf '\n  %s[U]%s %s\n' "$PU_ACCENT" "$PU_END" "$label"
+    fi
 }
 
 pu_details() {

@@ -176,6 +176,9 @@ ui_header() {
     local active=0 xn=0 sn=0 file summary os arch kernel
     local warp=$x socks="${C_GRAY}○ 未配置${C_RESET}"
     ui_title
+    local col=$((UI_WIDE * UI_COL))
+    local count_col=$col
+    (( UI_WIDE )) || count_col=24
     if ui_service_active nexus-xray; then x="${C_GREEN}● 运行中${C_RESET}"; active=1; fi
     if ui_service_active nexus-singbox; then sb="${C_GREEN}● 运行中${C_RESET}"; active=$((active+1)); fi
     for file in "$NEXUS_DIR/links/"*.txt; do
@@ -183,22 +186,29 @@ ui_header() {
         case ${file##*/} in xray_*) xn=$((xn+1)) ;; singbox_*) sn=$((sn+1)) ;; esac
     done
     case $active in
-        2) summary="${C_GREEN}双核运行" ;;
-        1) summary="${C_CYAN}单核运行" ;;
-        0) summary="${C_YELLOW}暂未运行" ;;
+        2) summary="${C_GREEN}● 双核运行" ;;
+        1) summary="${C_CYAN}● 单核运行" ;;
+        0) summary="${C_YELLOW}○ 暂未运行" ;;
     esac
-    printf '    %s%s  %s%d 节点%s\n' "$summary" "$C_RESET" "$C_GRAY" "$((xn+sn))" "$C_RESET"
-    if declare -F pu_line >/dev/null; then pu_line "$UI_WIDTH"; fi
+    printf '   %s%s%*s%s%d 节点%s\n' "$summary" "$C_RESET" "$((count_col - 22))" '' "$C_GRAY" "$((xn+sn))" "$C_RESET"
+    if declare -F pu_line >/dev/null; then pu_line "$UI_WIDTH" "$col"; fi
     os=$(sed -nE 's/^PRETTY_NAME="?([^"]*)"?$/\1/p' /etc/os-release 2>/dev/null | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//')
     arch=$(uname -m); kernel=$(uname -r | cut -d- -f1)
-    printf '  %s%.16s  /  %s' "$C_GRAY" "${os:-Linux}" "$arch"
-    if (( UI_WIDE )); then printf '  /  Linux %.10s  /  %s' "$kernel" "${INIT_SYSTEM:-systemd}"; fi
+    os=${os:-Linux}; os=${os:0:16}
+    printf '  %s系统          %s' "$C_GRAY" "$os"
+    local used=$((14 + ${#os})) part
+    for part in "$arch" "Linux ${kernel:0:10}" "${INIT_SYSTEM:-systemd}"; do
+        (( used + 3 + ${#part} <= UI_WIDTH )) || break
+        printf ' · %s' "$part"
+        used=$((used + 3 + ${#part}))
+        (( UI_WIDE )) || break
+    done
     printf '%s\n' "$C_RESET"
     ui_rule
     if ui_service_active nexus-warp; then warp="${C_GREEN}● 运行中${C_RESET}"; fi
     if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}● 已配置${C_RESET}"; fi
-    printf '  %s%-12s%s%s    %s%d 个节点%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$C_GRAY" "$xn" "$C_RESET"
-    printf '  %s%-12s%s%s    %s%d 个节点%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$C_GRAY" "$sn" "$C_RESET"
+    printf '  %s%-12s%s%s%*s%s%d 个节点%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$((count_col - 20))" '' "$C_GRAY" "$xn" "$C_RESET"
+    printf '  %s%-12s%s%s%*s%s%d 个节点%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$((count_col - 20))" '' "$C_GRAY" "$sn" "$C_RESET"
     printf '  %-12s%s\n' WARP "$warp" SOCKS5 "$socks"
     ui_rule
     printf '\n'

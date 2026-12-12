@@ -26,6 +26,27 @@ nx_install_app "$PWD"
 nx_register_commands "$NX_APP"
 source "$NX_APP/lib/update.sh"
 
+# The two status labels must start in the same cell, even on narrow terminals.
+(
+    export LC_ALL=C.UTF-8
+    ui_service_active() { return 1; }
+    NEXUS_DIR=$root/empty
+    PU_AVAILABLE=1 PU_STATUS='可更新至 v12.34.56'
+    render=ui_header
+    for COLUMNS in 40 64 80; do
+        for PANEL_VERSION in 2.0 1.5.0 12.34.56; do
+            "$render" > "$root/layout"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$root/layout" > "$root/plain"
+            title=$(sed -n '2p' "$root/plain")
+            version=$(sed -n '3p' "$root/plain")
+            [[ $title == *'○ 暂未运行'* ]]
+            [[ $version == *'↑ '* && $version == *'[U]'* ]]
+            [[ $(printf %s "${title%%○*}" | wc -L) == "$(printf %s "${version%%↑*}" | wc -L)" ]]
+            (( $(wc -L < "$root/plain") <= COLUMNS ))
+        done
+    done
+)
+
 # Stub curl only. Everything after the download, including signature verification, is real.
 curl() {
     local output='' url=${!#}
