@@ -61,7 +61,19 @@ nx_remove_component() {
 uninstall_core() {
     case $1 in xray|singbox) ;; *) ui_err '请选择 xray 或 singbox'; return 1 ;; esac
     nx_load_id || { ui_warn '未找到可信安装标识，未执行卸载。'; return 1; }
-    if nx_remove_component "$1"; then ui_ok "$1 的已登记资源已清理"; else ui_warn '部分资源已保留。'; return 1; fi
+    if nx_remove_component "$1"; then
+        if declare -F load_socks_outbound >/dev/null 2>&1; then
+            load_socks_outbound
+            if [[ ( $1 == xray && ( $SOCKS_OUT_SCOPE == xray || $SOCKS_OUT_SCOPE == xray-* ) ) ||
+                  ( $1 == singbox && ( $SOCKS_OUT_SCOPE == singbox || $SOCKS_OUT_SCOPE == sb-* ) ) ]]; then
+                nx_remove "$SOCKS_CONF" 2>/dev/null || true
+            fi
+        fi
+        ui_ok "$1 的已登记资源已清理"
+    else
+        ui_warn '部分资源已保留。'
+        return 1
+    fi
 }
 
 uninstall_all() {

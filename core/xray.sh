@@ -115,7 +115,9 @@ upgrade_xray_binary() {
         local restore_ok=1 rollback_ok=1
         for file in xray geoip.dat geosite.dat; do
             if [[ -f "${work}/old/${file}" ]]; then
-                if ! mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                local rb_tmp="${NEXUS_BIN}/${file}.rollback"
+                if ! cp -a "${work}/old/${file}" "$rb_tmp" || ! mv -f "$rb_tmp" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                    rm -f "$rb_tmp"
                     restore_ok=0
                     rollback_ok=0
                 fi
@@ -203,7 +205,9 @@ upgrade_xray_geodata() {
         local restore_ok=1 rollback_ok=1
         for file in geoip.dat geosite.dat; do
             if [[ -f "${work}/old/${file}" ]]; then
-                if ! mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                local rb_tmp="${NEXUS_BIN}/${file}.rollback"
+                if ! cp -a "${work}/old/${file}" "$rb_tmp" || ! mv -f "$rb_tmp" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                    rm -f "$rb_tmp"
                     restore_ok=0
                     rollback_ok=0
                 fi

@@ -221,66 +221,76 @@ apply_all_routing() {
 
     local failed=0
     local xray_cfg="${NEXUS_DIR}/xray/config.json"
-    if [[ -f "$xray_cfg" ]] && nx_owned "$xray_cfg"; then
-        local patch tmp_dir tmp_x
-        patch=$(build_xray_routing_json)
-        tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
-        tmp_x="${tmp_dir}/config.json"
-        if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
-            (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$xray_cfg" > "$tmp_x" 2>/dev/null)
+    if [[ -f "$xray_cfg" ]]; then
+        if ! nx_owned "$xray_cfg"; then
+            ui_warn "Xray 配置归属校验失败，已跳过路由热更新并保留原文件: ${xray_cfg}"
+            failed=1
         else
-            (umask 077; jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null)
-        fi
-        if [[ -s "$tmp_x" ]] && "${NEXUS_BIN}/xray" run -test -c "$tmp_x" >/dev/null 2>&1; then
-            ensure_nexus_user
-            chown "${NEXUS_USER}" "$tmp_x" 2>/dev/null || true
-            chmod 600 "$tmp_x"
-            if mv -f "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg"; then
-                rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                if service_ctl restart nexus-xray >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-xray; then
-                    ui_ok "已同步更新 Xray 节点出口路由"
+            local patch tmp_dir tmp_x
+            patch=$(build_xray_routing_json)
+            tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
+            tmp_x="${tmp_dir}/config.json"
+            if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
+                (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$xray_cfg" > "$tmp_x" 2>/dev/null)
+            else
+                (umask 077; jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null)
+            fi
+            if [[ -s "$tmp_x" ]] && "${NEXUS_BIN}/xray" run -test -c "$tmp_x" >/dev/null 2>&1; then
+                ensure_nexus_user
+                chown "${NEXUS_USER}" "$tmp_x" 2>/dev/null || true
+                chmod 600 "$tmp_x"
+                if mv -f "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg"; then
+                    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
+                    if service_ctl restart nexus-xray >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-xray; then
+                        ui_ok "已同步更新 Xray 节点出口路由"
+                    else
+                        ui_err "Xray 路由配置已写入，但服务重启失败，请检查日志。"
+                        failed=1
+                    fi
                 else
-                    ui_err "Xray 路由配置已写入，但服务重启失败，请检查日志。"
+                    rm -rf -- "$tmp_dir"
                     failed=1
                 fi
             else
                 rm -rf -- "$tmp_dir"
+                ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
                 failed=1
             fi
-        else
-            rm -rf -- "$tmp_dir"
-            ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
-            failed=1
         fi
     fi
 
     local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
-    if [[ -f "$sb_cfg" ]] && nx_owned "$sb_cfg"; then
-        local patch tmp_dir tmp_s
-        patch=$(build_singbox_routing_json)
-        tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
-        tmp_s="${tmp_dir}/config.json"
-        (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null)
-        if [[ -s "$tmp_s" ]] && "${NEXUS_BIN}/sing-box" check -c "$tmp_s" >/dev/null 2>&1; then
-            ensure_nexus_user
-            chown "${NEXUS_USER}" "$tmp_s" 2>/dev/null || true
-            chmod 600 "$tmp_s"
-            if mv -f "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg"; then
-                rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                if service_ctl restart nexus-singbox >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-singbox; then
-                    ui_ok "已同步更新 sing-box 节点出口路由"
+    if [[ -f "$sb_cfg" ]]; then
+        if ! nx_owned "$sb_cfg"; then
+            ui_warn "sing-box 配置归属校验失败，已跳过路由热更新并保留原文件: ${sb_cfg}"
+            failed=1
+        else
+            local patch tmp_dir tmp_s
+            patch=$(build_singbox_routing_json)
+            tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
+            tmp_s="${tmp_dir}/config.json"
+            (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null)
+            if [[ -s "$tmp_s" ]] && "${NEXUS_BIN}/sing-box" check -c "$tmp_s" >/dev/null 2>&1; then
+                ensure_nexus_user
+                chown "${NEXUS_USER}" "$tmp_s" 2>/dev/null || true
+                chmod 600 "$tmp_s"
+                if mv -f "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg"; then
+                    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
+                    if service_ctl restart nexus-singbox >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-singbox; then
+                        ui_ok "已同步更新 sing-box 节点出口路由"
+                    else
+                        ui_err "sing-box 路由配置已写入，但服务重启失败，请检查日志。"
+                        failed=1
+                    fi
                 else
-                    ui_err "sing-box 路由配置已写入，但服务重启失败，请检查日志。"
+                    rm -rf -- "$tmp_dir"
                     failed=1
                 fi
             else
                 rm -rf -- "$tmp_dir"
+                ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
                 failed=1
             fi
-        else
-            rm -rf -- "$tmp_dir"
-            ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
-            failed=1
         fi
     fi
     return "$failed"

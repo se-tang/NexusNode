@@ -240,18 +240,35 @@ nx_reconcile_legacy() {
                 if (( mig_rc == 0 || mig_rc == 3 )) &&
                    { ! nx_owned "$cert_sub/cert.pem" || ! nx_owned "$cert_sub/key.pem"; }; then
                     if command -v openssl >/dev/null 2>&1 &&
-                       openssl x509 -in "$cert_sub/cert.pem" -noout >/dev/null 2>&1 &&
-                       openssl pkey -in "$cert_sub/key.pem" -noout >/dev/null 2>&1; then
-                        if (( ! user_ready )); then
-                            ensure_nexus_user
-                            user_ready=1
+                       openssl x509 -in "$cert_sub/cert.pem" -noout -checkhost "$domain" >/dev/null 2>&1; then
+                        local cert_pub key_pub acme_match=1 acme_home="${ACME_HOME:-/root/.acme.sh}" acme_dir=""
+                        cert_pub=$(openssl x509 -in "$cert_sub/cert.pem" -pubkey -noout 2>/dev/null || true)
+                        key_pub=$(openssl pkey -in "$cert_sub/key.pem" -pubout 2>/dev/null || true)
+                        if [[ -d "${acme_home}/${domain}_ecc" ]]; then
+                            acme_dir="${acme_home}/${domain}_ecc"
+                        elif [[ -d "${acme_home}/${domain}" ]]; then
+                            acme_dir="${acme_home}/${domain}"
                         fi
-                        if chown "$NEXUS_USER" "$cert_sub/cert.pem" "$cert_sub/key.pem" 2>/dev/null; then
-                            chmod 644 "$cert_sub/cert.pem" 2>/dev/null || true
-                            chmod 600 "$cert_sub/key.pem" 2>/dev/null || true
+                        if [[ -n "$acme_dir" ]]; then
+                            if [[ -f "${acme_dir}/fullchain.cer" ]] && ! cmp -s "$cert_sub/cert.pem" "${acme_dir}/fullchain.cer"; then
+                                acme_match=0
+                            fi
+                            if [[ -f "${acme_dir}/${domain}.key" ]] && ! cmp -s "$cert_sub/key.pem" "${acme_dir}/${domain}.key"; then
+                                acme_match=0
+                            fi
                         fi
-                        nx_record "$cert_sub/cert.pem" 2>/dev/null || true
-                        nx_record "$cert_sub/key.pem" 2>/dev/null || true
+                        if [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" && "$acme_match" -eq 1 ]]; then
+                            if (( ! user_ready )); then
+                                ensure_nexus_user
+                                user_ready=1
+                            fi
+                            if chown "$NEXUS_USER" "$cert_sub/cert.pem" "$cert_sub/key.pem" 2>/dev/null; then
+                                chmod 644 "$cert_sub/cert.pem" 2>/dev/null || true
+                                chmod 600 "$cert_sub/key.pem" 2>/dev/null || true
+                            fi
+                            nx_record "$cert_sub/cert.pem" 2>/dev/null || true
+                            nx_record "$cert_sub/key.pem" 2>/dev/null || true
+                        fi
                     fi
                 fi
             fi

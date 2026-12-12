@@ -119,8 +119,9 @@ upgrade_singbox_binary() {
         if (( was_active )) && ui_service_active nexus-singbox; then
             service_ctl stop nexus-singbox >/dev/null 2>&1 || true
         fi
-        local restore_ok=1 rollback_ok=1
-        if ! mv -f "${work}/old/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "${NEXUS_BIN}/sing-box"; then
+        local restore_ok=1 rollback_ok=1 rb_tmp="${NEXUS_BIN}/sing-box.rollback"
+        if ! cp -a "${work}/old/sing-box" "$rb_tmp" || ! mv -f "$rb_tmp" "${NEXUS_BIN}/sing-box" || ! nx_record "${NEXUS_BIN}/sing-box"; then
+            rm -f "$rb_tmp"
             restore_ok=0
             rollback_ok=0
         fi

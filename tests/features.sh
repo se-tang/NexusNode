@@ -192,6 +192,22 @@ Le_Domain='r67.example.com'
 Le_ReloadCmd='__ACME_BASE64__START_${r67_b64}__ACME_BASE64__END_'
 EOF
 
+# Fourth cert: valid external private key that does NOT match cert.pem must NEVER be adopted!
+mismatch_cert_dir="$NEXUS_DIR/xray/certs/mismatch.example.com"
+nx_directory "$mismatch_cert_dir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -keyout "$mismatch_cert_dir/key.pem" -out "$mismatch_cert_dir/cert.pem" -subj "/CN=mismatch.example.com" 2>/dev/null
+nx_record "$mismatch_cert_dir/cert.pem"
+nx_record "$mismatch_cert_dir/key.pem"
+# Replace key.pem with an independent, mismatched private key
+openssl ecparam -name prime256v1 -genkey -noout -out "$mismatch_cert_dir/key.pem" 2>/dev/null
+mkdir -p "$ACME_HOME/mismatch.example.com_ecc"
+mm_b64=$(base64_encode_oneline "bash ${NX_APP}/nexus.sh _reload-certs mismatch.example.com")
+cat > "$ACME_HOME/mismatch.example.com_ecc/mismatch.example.com.conf" <<EOF
+Le_Domain='mismatch.example.com'
+Le_ReloadCmd='__ACME_BASE64__START_${mm_b64}__ACME_BASE64__END_'
+EOF
+
 # Verify chown runs BEFORE chmod 600 on legacy root-owned files, and failed chown skips chmod 600
 (
     NEXUS_USER="nexus_mock"
@@ -228,6 +244,8 @@ grep -Fq "$custom_b64" "$ACME_HOME/custom.example.com_ecc/custom.example.com.con
 [[ $(stat -c %a "$r67_cert_dir/key.pem") == "600" ]]
 nx_owned "$r67_cert_dir/cert.pem"
 nx_owned "$r67_cert_dir/key.pem"
+# Mismatched external private key must STILL be rejected as unowned!
+reject nx_owned "$mismatch_cert_dir/key.pem"
 rm -f "$legacy_unit" "$(nx_receipt "$legacy_unit")"
 
 # 3. Atomic 600 config writes under umask 022 + STRICT .json extension check (matching real Xray!)
@@ -602,17 +620,24 @@ fi
     [[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
     nx_owned "$NEXUS_BIN/xray"
 
-    # 6h. Rollback file-restore failure must preserve backup dir and NOT claim rollback succeeded
+    # 6h. Rollback nx_record failure after file copy must STILL keep backup files intact in .../old!
     start_calls=0
-    mv() {
-        if [[ "$*" == */old/xray* ]]; then return 1; fi
-        command mv "$@"
+    rec_calls=0
+    real_nx_record=$(declare -f nx_record)
+    eval "${real_nx_record/nx_record ()/_orig_nx_record ()}"
+    nx_record() {
+        if [[ $1 == "$NEXUS_BIN/xray" ]]; then
+            rec_calls=$((rec_calls + 1))
+            # 1st call = swap to new xray; 2nd call = rollback restore -> simulate failure
+            (( rec_calls == 2 )) && return 1
+        fi
+        _orig_nx_record "$@"
     }
     reject upgrade_xray_binary > "$root/rb_fail.out"
     ! grep -q "已自动回退到原版本" "$root/rb_fail.out"
     grep -q "备份已保留在" "$root/rb_fail.out"
     backup_left=$(find "$NX_STATE" -maxdepth 3 -path '*/old/xray' | head -n 1)
-    [[ -f "$backup_left" ]]
+    [[ -f "$backup_left" && -f "${backup_left%/xray}/geoip.dat" && -f "${backup_left%/xray}/geosite.dat" ]]
     rm -rf "${backup_left%/old/xray}"
 )
 
@@ -668,6 +693,48 @@ nx_record "$SOCKS_CONF"
     reject nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y > "$root/del_fail.out"
     ! grep -q "已删除节点 xray_vision_12345 并清理其专属 SOCKS5 出口规则" "$root/del_fail.out"
 )
+
+# 7c. Externally modified config must fail apply_all_routing & disable_socks_outbound (never false-ok)
+cat > "$SOCKS_CONF" <<'EOF'
+SOCKS_OUT_HOST=198.51.100.10
+SOCKS_OUT_PORT=1080
+SOCKS_OUT_USER=alice
+SOCKS_OUT_PASS=s3cr3t
+SOCKS_OUT_SCOPE=all
+EOF
+nx_record "$SOCKS_CONF"
+echo " " >> "$NEXUS_DIR/xray/config.json"
+(
+    service_ctl() { return 0; }
+    ui_service_active() { return 0; }
+    reject disable_socks_outbound > "$root/unowned_socks.out"
+    grep -q "归属校验失败" "$root/unowned_socks.out"
+    ! grep -q "已清除 SOCKS5 出口配置。" "$root/unowned_socks.out"
+)
+
+# 7d. Deleting the LAST node of a core (via uninstall_core) must also clean its exclusive SOCKS5 config
+rm -rf "$NEXUS_DIR/xray/certs" "$NEXUS_DIR/links/"*
+nx_directory "$NEXUS_DIR/xray/certs"
+cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
+{"inbounds":[{"tag":"xray-vision-12345","port":12345}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+EOF
+chmod 600 "$NEXUS_DIR/xray/config.json"
+nx_record "$NEXUS_DIR/xray/config.json"
+nx_save_link xray vision 12345 demo_last
+cat > "$SOCKS_CONF" <<'EOF'
+SOCKS_OUT_HOST=198.51.100.10
+SOCKS_OUT_PORT=1080
+SOCKS_OUT_USER=alice
+SOCKS_OUT_PASS=s3cr3t
+SOCKS_OUT_SCOPE=xray-vision-12345
+EOF
+nx_record "$SOCKS_CONF"
+(
+    nx_remove_service() { return 0; }
+    nx_guard_service() { return 0; }
+    nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y >/dev/null
+)
+[[ ! -e "$SOCKS_CONF" ]]
 
 # 8. OpenRC log viewer reads managed log file
 INIT_SYSTEM=openrc
