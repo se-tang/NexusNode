@@ -4,6 +4,12 @@
   </a>
   <h1>NexusNode</h1>
   <p><strong>Xray-core 与 sing-box，单独部署或同时运行。</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/NexusNode-v2.0-5964C9?style=flat-square" alt="NexusNode v2.0" />
+    <img src="https://img.shields.io/badge/1-Xray--core-A78BFA?style=flat-square" alt="1 Xray-core" />
+    <img src="https://img.shields.io/badge/2-sing--box-31C5D8?style=flat-square" alt="2 sing-box" />
+    <img src="https://img.shields.io/badge/Linux-systemd%20%2F%20OpenRC-334155?style=flat-square" alt="Linux · systemd / OpenRC" />
+  </p>
   <p><a href="#cores">🧩 选协议</a>　·　<a href="#panel">🖥️ 看面板</a>　·　<a href="#ops">🧰 打开工具箱</a></p>
 </div>
 
