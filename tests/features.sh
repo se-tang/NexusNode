@@ -150,11 +150,13 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 chmod 644 "$legacy_cert_dir/cert.pem" "$legacy_cert_dir/key.pem"
 nx_record "$legacy_cert_dir/cert.pem"
 nx_record "$legacy_cert_dir/key.pem"
-# Simulate cert already auto-renewed by legacy acme.sh (new valid X.509 cert & key, digest changed!)
+# Simulate cert already auto-renewed by legacy acme.sh (new valid X.509 cert & key, matching acme.sh source!)
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 \
     -keyout "$legacy_cert_dir/key.pem" -out "$legacy_cert_dir/cert.pem" -subj "/CN=legacy.example.com" 2>/dev/null
 chmod 644 "$legacy_cert_dir/cert.pem" "$legacy_cert_dir/key.pem"
 mkdir -p "$ACME_HOME/legacy.example.com_ecc"
+cp "$legacy_cert_dir/cert.pem" "$ACME_HOME/legacy.example.com_ecc/fullchain.cer"
+cp "$legacy_cert_dir/key.pem" "$ACME_HOME/legacy.example.com_ecc/legacy.example.com.key"
 old_b64=$(base64_encode_oneline "systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true")
 cat > "$ACME_HOME/legacy.example.com_ecc/legacy.example.com.conf" <<EOF
 Le_Domain='legacy.example.com'
@@ -186,10 +188,29 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
     -keyout "$r67_cert_dir/key.pem" -out "$r67_cert_dir/cert.pem" -subj "/CN=r67.example.com" 2>/dev/null
 chmod 644 "$r67_cert_dir/cert.pem" "$r67_cert_dir/key.pem"
 mkdir -p "$ACME_HOME/r67.example.com_ecc"
+cp "$r67_cert_dir/cert.pem" "$ACME_HOME/r67.example.com_ecc/fullchain.cer"
+cp "$r67_cert_dir/key.pem" "$ACME_HOME/r67.example.com_ecc/r67.example.com.key"
 r67_b64=$(base64_encode_oneline "bash ${NX_APP}/nexus.sh _reload-certs r67.example.com")
 cat > "$ACME_HOME/r67.example.com_ecc/r67.example.com.conf" <<EOF
 Le_Domain='r67.example.com'
 Le_ReloadCmd='__ACME_BASE64__START_${r67_b64}__ACME_BASE64__END_'
+EOF
+
+# Fifth cert: matching external same-domain cert+key WITHOUT matching acme.sh source files must NEVER be adopted!
+ext_cert_dir="$NEXUS_DIR/xray/certs/ext.example.com"
+nx_directory "$ext_cert_dir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -keyout "$ext_cert_dir/key.pem" -out "$ext_cert_dir/cert.pem" -subj "/CN=ext.example.com" 2>/dev/null
+nx_record "$ext_cert_dir/cert.pem"
+nx_record "$ext_cert_dir/key.pem"
+# Replace BOTH cert.pem and key.pem with a fresh same-domain external pair, while ACME dir only has .conf
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 \
+    -keyout "$ext_cert_dir/key.pem" -out "$ext_cert_dir/cert.pem" -subj "/CN=ext.example.com" 2>/dev/null
+mkdir -p "$ACME_HOME/ext.example.com_ecc"
+ext_b64=$(base64_encode_oneline "bash ${NX_APP}/nexus.sh _reload-certs ext.example.com")
+cat > "$ACME_HOME/ext.example.com_ecc/ext.example.com.conf" <<EOF
+Le_Domain='ext.example.com'
+Le_ReloadCmd='__ACME_BASE64__START_${ext_b64}__ACME_BASE64__END_'
 EOF
 
 # Fourth cert: valid external private key that does NOT match cert.pem must NEVER be adopted!
@@ -244,8 +265,10 @@ grep -Fq "$custom_b64" "$ACME_HOME/custom.example.com_ecc/custom.example.com.con
 [[ $(stat -c %a "$r67_cert_dir/key.pem") == "600" ]]
 nx_owned "$r67_cert_dir/cert.pem"
 nx_owned "$r67_cert_dir/key.pem"
-# Mismatched external private key must STILL be rejected as unowned!
+# Mismatched external private key AND external same-domain cert+key without ACME source must stay unowned!
 reject nx_owned "$mismatch_cert_dir/key.pem"
+reject nx_owned "$ext_cert_dir/cert.pem"
+reject nx_owned "$ext_cert_dir/key.pem"
 rm -f "$legacy_unit" "$(nx_receipt "$legacy_unit")"
 
 # 3. Atomic 600 config writes under umask 022 + STRICT .json extension check (matching real Xray!)
@@ -712,7 +735,27 @@ echo " " >> "$NEXUS_DIR/xray/config.json"
     ! grep -q "已清除 SOCKS5 出口配置。" "$root/unowned_socks.out"
 )
 
-# 7d. Deleting the LAST node of a core (via uninstall_core) must also clean its exclusive SOCKS5 config
+# 7c-2. Missing jq when configs exist must fail disable_socks_outbound & apply_all_routing
+cat > "$SOCKS_CONF" <<'EOF'
+SOCKS_OUT_HOST=198.51.100.10
+SOCKS_OUT_PORT=1080
+SOCKS_OUT_USER=alice
+SOCKS_OUT_PASS=s3cr3t
+SOCKS_OUT_SCOPE=all
+EOF
+nx_record "$SOCKS_CONF"
+(
+    command() {
+        [[ $1 == -v && $2 == jq ]] && return 1
+        builtin command "$@"
+    }
+    reject disable_socks_outbound > "$root/nojq_socks.out"
+    grep -q "未检测到 jq" "$root/nojq_socks.out"
+    ! grep -q "已清除 SOCKS5 出口配置。" "$root/nojq_socks.out"
+)
+
+# 7d. Deleting the LAST node of a core (via uninstall_core) must also clean its exclusive SOCKS5 config,
+#     and return non-zero if that exclusive SOCKS5 config was externally modified!
 rm -rf "$NEXUS_DIR/xray/certs" "$NEXUS_DIR/links/"*
 nx_directory "$NEXUS_DIR/xray/certs"
 cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
@@ -735,6 +778,38 @@ nx_record "$SOCKS_CONF"
     nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y >/dev/null
 )
 [[ ! -e "$SOCKS_CONF" ]]
+
+# Tampered exclusive SOCKS5 config during last-node deletion must fail honestly and retain the file
+nx_directory "$NEXUS_DIR/xray"
+nx_directory "$NEXUS_DIR/xray/certs"
+make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
+echo "geo" > "$NEXUS_BIN/geoip.dat"
+echo "site" > "$NEXUS_BIN/geosite.dat"
+nx_record "$NEXUS_BIN/xray"
+nx_record "$NEXUS_BIN/geoip.dat"
+nx_record "$NEXUS_BIN/geosite.dat"
+cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
+{"inbounds":[{"tag":"xray-vision-12345","port":12345}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+EOF
+chmod 600 "$NEXUS_DIR/xray/config.json"
+nx_record "$NEXUS_DIR/xray/config.json"
+nx_save_link xray vision 12345 demo_last2
+cat > "$SOCKS_CONF" <<'EOF'
+SOCKS_OUT_HOST=198.51.100.10
+SOCKS_OUT_PORT=1080
+SOCKS_OUT_USER=alice
+SOCKS_OUT_PASS=s3cr3t
+SOCKS_OUT_SCOPE=xray-vision-12345
+EOF
+nx_record "$SOCKS_CONF"
+echo "# user edited" >> "$SOCKS_CONF"
+(
+    nx_remove_service() { return 0; }
+    nx_guard_service() { return 0; }
+    reject nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y > "$root/last_tampered_socks.out"
+    grep -q "专属 SOCKS5 配置未通过归属校验已保留" "$root/last_tampered_socks.out"
+)
+[[ -f "$SOCKS_CONF" ]]
 
 # 8. OpenRC log viewer reads managed log file
 INIT_SYSTEM=openrc

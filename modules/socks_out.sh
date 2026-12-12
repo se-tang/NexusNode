@@ -214,13 +214,17 @@ build_singbox_routing_json() {
 }
 
 apply_all_routing() {
+    local xray_cfg="${NEXUS_DIR}/xray/config.json"
+    local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
     if ! command -v jq >/dev/null 2>&1; then
-        ui_warn "未检测到 jq，跳过现有节点配置热更新。"
+        if [[ -f "$xray_cfg" || -f "$sb_cfg" ]]; then
+            ui_err "未检测到 jq，无法同步更新现有节点路由配置。"
+            return 1
+        fi
         return 0
     fi
 
     local failed=0
-    local xray_cfg="${NEXUS_DIR}/xray/config.json"
     if [[ -f "$xray_cfg" ]]; then
         if ! nx_owned "$xray_cfg"; then
             ui_warn "Xray 配置归属校验失败，已跳过路由热更新并保留原文件: ${xray_cfg}"
@@ -259,7 +263,6 @@ apply_all_routing() {
         fi
     fi
 
-    local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
     if [[ -f "$sb_cfg" ]]; then
         if ! nx_owned "$sb_cfg"; then
             ui_warn "sing-box 配置归属校验失败，已跳过路由热更新并保留原文件: ${sb_cfg}"
