@@ -35,6 +35,88 @@ ensure_singbox_binary() {
     nx_record "$NEXUS_BIN/sing-box"
 }
 
+upgrade_singbox_binary() {
+    if [[ ! -x "${NEXUS_BIN}/sing-box" ]]; then
+        ui_info "未安装 sing-box，已跳过。"
+        return 0
+    fi
+    local cfg="${NEXUS_DIR}/sing-box/config.json"
+    nx_available "$NEXUS_BIN/sing-box" || return 1
+    if [[ -e "$NX_SYSTEMD/nexus-singbox.service" || -e "$NX_OPENRC/nexus-singbox" ]]; then
+        nx_guard_service nexus-singbox || return 1
+    fi
+
+    local cur_ver ver arch sb_arch="amd64" libc_suffix=""
+    cur_ver=$("${NEXUS_BIN}/sing-box" version 2>/dev/null | awk '/sing-box version/ {print $3; exit}' || true)
+    ver=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 5 --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | awk -F'/v' '{print $NF}' || true)
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ui_err "无法获取 sing-box 最新版本号，请检查网络连接。"
+        return 1
+    fi
+    if [[ -n "$cur_ver" && "$cur_ver" == "$ver" ]]; then
+        ui_ok "sing-box 已是最新版本 (v${cur_ver})"
+        return 0
+    fi
+
+    arch=$(uname -m)
+    case "$arch" in
+        aarch64|arm64) sb_arch="arm64" ;;
+        x86_64|amd64)  sb_arch="amd64" ;;
+    esac
+    [[ -f /etc/alpine-release ]] && libc_suffix="-musl"
+
+    local pkg_name="sing-box-${ver}-linux-${sb_arch}${libc_suffix}"
+    local work was_active=0 new_ver=""
+    work=$(mktemp -d "$NX_STATE/upgrade.XXXXXX") || return 1
+    mkdir -p "$work/new" "$work/old" || { rm -rf -- "$work"; return 1; }
+
+    if ! run_step "下载最新 sing-box v${ver}${libc_suffix} 内核" "
+        curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg_name}.tar.gz -o ${work}/sb.tar.gz &&
+        tar -xzf ${work}/sb.tar.gz -C ${work} &&
+        mv ${work}/${pkg_name}/sing-box ${work}/new/sing-box &&
+        chmod +x ${work}/new/sing-box
+    "; then
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    new_ver=$("${work}/new/sing-box" version 2>/dev/null | awk '/sing-box version/ {print $3; exit}' || true)
+    if [[ -z "$new_ver" ]]; then
+        ui_err "新下载的 sing-box 无法运行，已保留原版本。"
+        rm -rf -- "$work"
+        return 1
+    fi
+    if [[ -f "$cfg" ]] && ! "${work}/new/sing-box" check -c "$cfg" >/dev/null 2>&1; then
+        ui_err "新版 sing-box (v${new_ver}) 与当前配置不兼容，已保留原版本。"
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    ui_service_active nexus-singbox && was_active=1
+    cp -a "${NEXUS_BIN}/sing-box" "${work}/old/sing-box" || { rm -rf -- "$work"; return 1; }
+
+    local swapped=1
+    if ! mv -f "${work}/new/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "${NEXUS_BIN}/sing-box"; then
+        swapped=0
+    fi
+    if (( swapped )) && (( was_active )); then
+        if ! service_ctl restart nexus-singbox >/dev/null 2>&1; then
+            swapped=0
+        fi
+    fi
+
+    if (( ! swapped )); then
+        mv -f "${work}/old/sing-box" "${NEXUS_BIN}/sing-box" && nx_record "${NEXUS_BIN}/sing-box" || true
+        (( was_active )) && service_ctl restart nexus-singbox >/dev/null 2>&1 || true
+        rm -rf -- "$work"
+        ui_err "sing-box 更新后启动失败，已自动回退到原版本。"
+        return 1
+    fi
+
+    rm -rf -- "$work"
+    ui_ok "sing-box 已更新: v${cur_ver:-未知} -> v${new_ver}"
+}
+
 build_singbox_routing() {
     local j
     j=$(build_singbox_routing_json)
@@ -80,17 +162,19 @@ deploy_singbox_service() {
     shift
     local protos=("$@")
     [[ ${#protos[@]} -eq 0 ]] && protos=("tcp")
+    local cfg="${NEXUS_DIR}/sing-box/config.json"
 
-    if ! "${NEXUS_BIN}/sing-box" check -c "${NEXUS_DIR}/sing-box/config.json" >/dev/null 2>&1; then
+    if ! "${NEXUS_BIN}/sing-box" check -c "$cfg" >/dev/null 2>&1; then
         ui_err "sing-box 配置文件校验失败："
-        "${NEXUS_BIN}/sing-box" check -c "${NEXUS_DIR}/sing-box/config.json" || true
+        "${NEXUS_BIN}/sing-box" check -c "$cfg" || true
         return 1
     fi
-    nx_record "$NEXUS_DIR/sing-box/config.json" || return 1
+    ensure_nexus_user
+    chown "$NEXUS_USER" "$cfg" && chmod 600 "$cfg" && nx_record "$cfg" || return 1
     for p in "${protos[@]}"; do
         open_firewall_port "$port" "$p"
     done
-    create_service "nexus-singbox" "${NEXUS_BIN}/sing-box run -c ${NEXUS_DIR}/sing-box/config.json" "NexusNode sing-box Service"
+    create_service "nexus-singbox" "${NEXUS_BIN}/sing-box run -c ${cfg}" "NexusNode sing-box Service"
 }
 
 # Usage: deploy_singbox_node [reality|hy2|tuic|anytls|ss2022|mixed] [port] [hop_range] [sni]
@@ -132,10 +216,13 @@ deploy_singbox_node() {
     case "$mode" in
         reality)
             if [[ -z "$sni" ]]; then
-                benchmark_sni sni
-                [[ "$NON_INTERACTIVE" != "true" ]] && ui_ask "确认或修改伪装 SNI 域名" "$sni" sni
+                prompt_camouflage_sni sni 1
+            else
+                sni="$(validate_sni "$sni")" || return 1
+                if ! is_allowed_reality_sni "$sni"; then
+                    ui_warn "手动指定的域名属于不推荐用于 Reality 的类型: ${sni}"
+                fi
             fi
-            sni="$(validate_sni "$sni")" || return 1
 
             local uuid short_id key_pair priv_key pub_key
             uuid=$(cat /proc/sys/kernel/random/uuid)

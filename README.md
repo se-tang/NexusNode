@@ -61,7 +61,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 
 <p align="center"><a href="./assets/terminal-mobile.png">📱 手机 SSH</a>　·　<a href="./assets/terminal-update.png">🔄 更新页面</a></p>
 
-🔗 **节点管理**　按 <kbd>4</kbd> 查看链接，再按 <kbd>d</kbd> 可删除指定节点。
+🔗 **节点管理**　按 <kbd>4</kbd> 查看链接，再按 <kbd>d</kbd> 删除指定节点，按 <kbd>u</kbd> 平滑更新内核。
 
 🔄 **更新面板**　按 <kbd>U</kbd> 立即检查，有新版按 <kbd>2</kbd> 安装，按 <kbd>3</kbd> 切换自动更新。
 
@@ -102,6 +102,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | SOCKS5 出口 | `nx socks` / `nx socks off` |
 | 系统诊断 | `nx doctor` / `nx doctor --fix` |
 | 网络调优 | `nx tune` |
+| 更新内核 | `nx upgrade` |
 
 运行 `nx --help` 查看完整参数。
 

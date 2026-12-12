@@ -17,7 +17,9 @@ jobs:
           fetch-depth: 0
       - name: Offline tests
         run: |
+          bash tests/ownership.sh
           bash tests/tune.sh
+          bash tests/features.sh
           bash tests/update.sh
       - name: Sign and publish changed management scripts
         env:

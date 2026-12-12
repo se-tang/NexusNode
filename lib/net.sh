@@ -874,7 +874,34 @@ generate_self_signed_cert() {
         -out "${cert_dir}/cert.pem" \
         -subj "/CN=${domain}" \
         -addext "subjectAltName=${san}" >/dev/null 2>&1 || return 1
-    chown "$NEXUS_USER" "$cert_dir"/{cert,key}.pem && nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
+    chown "$NEXUS_USER" "$cert_dir"/{cert,key}.pem &&
+        chmod 644 "$cert_dir/cert.pem" && chmod 600 "$cert_dir/key.pem" &&
+        nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
+}
+
+# Safely fix permissions, refresh ownership receipts, and reload services after ACME renewal
+nx_reload_certs() {
+    local domain="${1:-}" svc
+    nx_load_id || return 0
+    ensure_nexus_user
+    if [[ -n "$domain" ]]; then
+        domain="$(validate_sni "$domain" 2>/dev/null || true)"
+        if [[ -n "$domain" ]]; then
+            local cert_dir="${NEXUS_DIR}/xray/certs/${domain}"
+            local cert="${cert_dir}/cert.pem" key="${cert_dir}/key.pem"
+            if [[ -f "$cert" && ! -L "$cert" && -e $(nx_receipt "$cert") ]] &&
+               [[ -f "$key" && ! -L "$key" && -e $(nx_receipt "$key") ]]; then
+                chown "$NEXUS_USER" "$cert" "$key" &&
+                    chmod 644 "$cert" && chmod 600 "$key" &&
+                    nx_record "$cert" && nx_record "$key" || return 1
+            fi
+        fi
+    fi
+    for svc in nexus-xray nexus-singbox; do
+        if ui_service_active "$svc"; then
+            service_ctl restart "$svc" 2>/dev/null || true
+        fi
+    done
 }
 
 issue_acme_cert() {
@@ -919,12 +946,15 @@ issue_acme_cert() {
 
     nx_directory "$cert_dir" && nx_available "$cert_dir/cert.pem" && nx_available "$cert_dir/key.pem" || return 1
     ensure_nexus_user
+    local reload_cmd="bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _reload-certs ${domain}"
     run_step "安装证书并配置自动续期重载" "
         ${acme_bin} --install-cert -d ${domain} --ecc \
             --fullchain-file ${cert_dir}/cert.pem \
             --key-file ${cert_dir}/key.pem \
-            --reloadcmd 'systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true' &&
-        chown ${NEXUS_USER} ${cert_dir}/cert.pem ${cert_dir}/key.pem
+            --reloadcmd '${reload_cmd}' &&
+        chown ${NEXUS_USER} ${cert_dir}/cert.pem ${cert_dir}/key.pem &&
+        chmod 644 ${cert_dir}/cert.pem &&
+        chmod 600 ${cert_dir}/key.pem
     " && nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
 }
 
@@ -1006,6 +1036,60 @@ prepare_self_signed_tls() {
     ui_ok "已生成 365 天 ECC 合规证书 (${TLS_DOMAIN})"
 }
 
+# Idempotently apply a single Hysteria 2 UDP port hopping rule
+nx_apply_hop_rule() {
+    local listen_port="$1"
+    local backend="$2"
+    local hop_start="$3"
+    local hop_end="$4"
+    [[ $listen_port =~ ^[0-9]+$ && $hop_start =~ ^[0-9]+$ && $hop_end =~ ^[0-9]+$ ]] || return 1
+    (( listen_port >= 1 && listen_port <= 65535 && hop_start >= 1 && hop_end <= 65535 && hop_start <= hop_end )) || return 1
+    [[ $NX_ID =~ ^[0-9a-f]{32}$ ]] || return 1
+    local table="nx_${NX_ID}_${listen_port}"
+    case "$backend" in
+        nft)
+            command -v nft >/dev/null 2>&1 || return 1
+            local tables
+            tables=$(nft list tables 2>/dev/null) || return 1
+            if grep -Fxq "table inet $table" <<< "$tables"; then
+                nft delete table inet "$table" || return 1
+            fi
+            nft create table inet "$table" &&
+                nft add chain inet "$table" prerouting '{ type nat hook prerouting priority dstnat; policy accept; }' &&
+                nft add rule inet "$table" prerouting udp dport "${hop_start}-${hop_end}" redirect to ":${listen_port}"
+            ;;
+        iptables)
+            command -v iptables >/dev/null 2>&1 || return 1
+            local -a args=(-p udp --dport "${hop_start}:${hop_end}" -m comment --comment "$table" -j REDIRECT --to-ports "$listen_port")
+            if ! iptables -t nat -C PREROUTING "${args[@]}" 2>/dev/null; then
+                iptables -t nat -A PREROUTING "${args[@]}" || return 1
+            fi
+            if command -v ip6tables >/dev/null 2>&1; then
+                if ! ip6tables -t nat -C PREROUTING "${args[@]}" 2>/dev/null; then
+                    ip6tables -t nat -A PREROUTING "${args[@]}" 2>/dev/null || true
+                fi
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Restore verified Hysteria 2 port hopping rules on service start / reboot
+nx_restore_hops() {
+    nx_load_id || return 0
+    local f port backend start end rc=0
+    for f in "$NX_STATE"/hop-*; do
+        [[ -e $f || -L $f ]] || continue
+        port=${f##*-}
+        if [[ $port =~ ^[0-9]+$ ]] && nx_owned "$f" && read -r backend start end < "$f"; then
+            nx_apply_hop_rule "$port" "$backend" "$start" "$end" || rc=1
+        fi
+    done
+    return "$rc"
+}
+
 # Configure Hysteria 2 UDP Port Hopping (nftables / iptables)
 setup_hy2_port_hopping() {
     local listen_port="$1"
@@ -1014,22 +1098,20 @@ setup_hy2_port_hopping() {
     local hop_end="${hop_range#*:}"
 
     [[ $listen_port =~ ^[0-9]+$ && $hop_range =~ ^[0-9]+:[0-9]+$ ]] || return 1
-    local table="nx_${NX_ID}_${listen_port}" record="$NX_STATE/hop-$listen_port" backend cmd
+    (( hop_start >= 1 && hop_end <= 65535 && hop_start <= hop_end )) || return 1
+    local record="$NX_STATE/hop-$listen_port" backend=""
     nx_clear_hops "$listen_port" || return 1
     if command -v nft >/dev/null 2>&1; then
         backend=nft
-        cmd="nft create table inet $table &&
-             nft add chain inet $table prerouting '{ type nat hook prerouting priority dstnat; policy accept; }' &&
-             nft add rule inet $table prerouting udp dport ${hop_start}-${hop_end} redirect to :${listen_port}"
     elif command -v iptables >/dev/null 2>&1; then
         backend=iptables
-        local args="-t nat -A PREROUTING -p udp --dport $hop_range -m comment --comment $table -j REDIRECT --to-ports $listen_port"
-        cmd="iptables $args && { ip6tables $args 2>/dev/null || true; }"
     else
         ui_warn "未检测到 nftables/iptables，跳过 UDP 端口跳跃规则。"
         return 0
     fi
-    if run_step "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})" "$cmd"; then
+    open_firewall_port "${hop_start}:${hop_end}" "udp"
+    if nx_apply_hop_rule "$listen_port" "$backend" "$hop_start" "$hop_end" >> "$NEXUS_LOG" 2>&1; then
+        ui_ok "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})"
         printf '%s %s %s\n' "$backend" "$hop_start" "$hop_end" > "$record" && nx_record "$record"
     else
         ui_warn '端口跳跃规则下发失败，主端口仍可正常使用。'

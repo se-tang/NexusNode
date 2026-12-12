@@ -18,7 +18,20 @@ is_socks_out_enabled_for() {
     local core="$1" # xray | singbox
     load_socks_outbound
     [[ -z "$SOCKS_OUT_HOST" || -z "$SOCKS_OUT_PORT" ]] && return 1
-    [[ "$SOCKS_OUT_SCOPE" == "all" || "$SOCKS_OUT_SCOPE" == "$core" ]]
+    case "$core" in
+        xray)    [[ "$SOCKS_OUT_SCOPE" == "all" || "$SOCKS_OUT_SCOPE" == "xray" || "$SOCKS_OUT_SCOPE" == xray-* ]] ;;
+        singbox) [[ "$SOCKS_OUT_SCOPE" == "all" || "$SOCKS_OUT_SCOPE" == "singbox" || "$SOCKS_OUT_SCOPE" == sb-* ]] ;;
+        *)       return 1 ;;
+    esac
+}
+
+socks_scope_tag_for() {
+    local core="$1"
+    if [[ "$core" == "xray" && "$SOCKS_OUT_SCOPE" == xray-* ]]; then
+        printf '%s' "$SOCKS_OUT_SCOPE"
+    elif [[ "$core" == "singbox" && "$SOCKS_OUT_SCOPE" == sb-* ]]; then
+        printf '%s' "$SOCKS_OUT_SCOPE"
+    fi
 }
 
 url_decode() {
@@ -89,16 +102,19 @@ json_escape() {
 
 # Unified outbound+routing builder for Xray-core (handles direct, WARP, and SOCKS5)
 build_xray_routing_json() {
-    local warp_on="false" socks_on="false"
+    local warp_on="false" socks_on="false" socks_tag=""
     if [[ "${WARP_OVERRIDE:-}" == "enable" ]]; then
         warp_on="true"
     elif [[ "${WARP_OVERRIDE:-}" != "disable" ]]; then
         is_warp_active && warp_on="true"
     fi
-    is_socks_out_enabled_for "xray" && socks_on="true"
+    if is_socks_out_enabled_for "xray"; then
+        socks_on="true"
+        socks_tag=$(socks_scope_tag_for "xray")
+    fi
 
     local default_tag="direct"
-    [[ "$socks_on" == "true" ]] && default_tag="socks-out"
+    [[ "$socks_on" == "true" && -z "$socks_tag" ]] && default_tag="socks-out"
 
     local outbounds='['
     if [[ "$socks_on" == "true" ]]; then
@@ -118,27 +134,46 @@ build_xray_routing_json() {
     fi
     outbounds+=',{"tag":"block","protocol":"blackhole"}]'
 
-    if [[ "$warp_on" == "true" ]]; then
-        printf '{"outbounds":%s,"routing":{"domainStrategy":"IPIfNonMatch","rules":[{"type":"field","domain":["geosite:openai","geosite:anthropic","geosite:netflix","geosite:disney","geosite:google"],"outboundTag":"warp-out"},{"type":"field","network":"tcp,udp","outboundTag":"%s"}]}}' "$outbounds" "$default_tag"
-    elif [[ "$socks_on" == "true" ]]; then
-        printf '{"outbounds":%s,"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"direct"},{"type":"field","network":"tcp,udp","outboundTag":"socks-out"}]}}' "$outbounds"
-    else
+    if [[ "$warp_on" != "true" && "$socks_on" != "true" ]]; then
         printf '{"outbounds":%s}' "$outbounds"
+        return 0
     fi
+
+    local strategy="AsIs"
+    [[ "$warp_on" == "true" ]] && strategy="IPIfNonMatch"
+    local -a rules=()
+    if [[ "$socks_on" == "true" ]]; then
+        rules+=('{"type":"field","ip":["geoip:private"],"outboundTag":"direct"}')
+    fi
+    if [[ "$warp_on" == "true" ]]; then
+        rules+=('{"type":"field","domain":["geosite:openai","geosite:anthropic","geosite:netflix","geosite:disney","geosite:google"],"outboundTag":"warp-out"}')
+    fi
+    if [[ "$socks_on" == "true" && -n "$socks_tag" ]]; then
+        local t_esc
+        t_esc=$(json_escape "$socks_tag")
+        rules+=("{\"type\":\"field\",\"inboundTag\":[\"${t_esc}\"],\"outboundTag\":\"socks-out\"}")
+    fi
+    rules+=("{\"type\":\"field\",\"network\":\"tcp,udp\",\"outboundTag\":\"${default_tag}\"}")
+
+    local IFS=','
+    printf '{"outbounds":%s,"routing":{"domainStrategy":"%s","rules":[%s]}}' "$outbounds" "$strategy" "${rules[*]}"
 }
 
 # Unified outbound+route builder for sing-box (handles direct, WARP, and SOCKS5)
 build_singbox_routing_json() {
-    local warp_on="false" socks_on="false"
+    local warp_on="false" socks_on="false" socks_tag=""
     if [[ "${WARP_OVERRIDE:-}" == "enable" ]]; then
         warp_on="true"
     elif [[ "${WARP_OVERRIDE:-}" != "disable" ]]; then
         is_warp_active && warp_on="true"
     fi
-    is_socks_out_enabled_for "singbox" && socks_on="true"
+    if is_socks_out_enabled_for "singbox"; then
+        socks_on="true"
+        socks_tag=$(socks_scope_tag_for "singbox")
+    fi
 
     local final_tag="direct"
-    [[ "$socks_on" == "true" ]] && final_tag="socks-out"
+    [[ "$socks_on" == "true" && -z "$socks_tag" ]] && final_tag="socks-out"
 
     local outbounds='[{"type":"direct","tag":"direct"}'
     if [[ "$socks_on" == "true" ]]; then
@@ -157,10 +192,22 @@ build_singbox_routing_json() {
     fi
     outbounds+=']'
 
+    local -a rules=()
+    if [[ "$socks_on" == "true" ]]; then
+        rules+=('{"ip_is_private":true,"outbound":"direct"}')
+    fi
     if [[ "$warp_on" == "true" ]]; then
-        printf '{"outbounds":%s,"route":{"rules":[{"domain_suffix":["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","netflix.com","google.com"],"outbound":"warp-out"}],"final":"%s"}}' "$outbounds" "$final_tag"
-    elif [[ "$socks_on" == "true" ]]; then
-        printf '{"outbounds":%s,"route":{"rules":[{"ip_is_private":true,"outbound":"direct"}],"final":"socks-out"}}' "$outbounds"
+        rules+=('{"domain_suffix":["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","netflix.com","google.com"],"outbound":"warp-out"}')
+    fi
+    if [[ "$socks_on" == "true" && -n "$socks_tag" ]]; then
+        local t_esc
+        t_esc=$(json_escape "$socks_tag")
+        rules+=("{\"inbound\":[\"${t_esc}\"],\"outbound\":\"socks-out\"}")
+    fi
+
+    if (( ${#rules[@]} > 0 )); then
+        local IFS=','
+        printf '{"outbounds":%s,"route":{"rules":[%s],"final":"%s"}}' "$outbounds" "${rules[*]}" "$final_tag"
     else
         printf '{"outbounds":%s,"route":{"final":"direct"}}' "$outbounds"
     fi
@@ -181,17 +228,16 @@ apply_all_routing() {
         else
             jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null
         fi
-        if [[ -s "$tmp_x" ]]; then
+        if [[ -s "$tmp_x" ]] && "${NEXUS_BIN}/xray" run -test -c "$tmp_x" >/dev/null 2>&1; then
+            ensure_nexus_user
+            chown "${NEXUS_USER}" "$tmp_x" 2>/dev/null || true
+            chmod 600 "$tmp_x"
             mv "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg" || return 1
-            chown "${NEXUS_USER}:${NEXUS_USER}" "$xray_cfg" 2>/dev/null || true
-            if "${NEXUS_BIN}/xray" run -test -c "$xray_cfg" >/dev/null 2>&1; then
-                service_ctl restart nexus-xray
-                ui_ok "已同步更新 Xray 节点出口路由"
-            else
-                ui_warn "Xray 配置热更新校验失败，请检查 ${xray_cfg}"
-            fi
+            service_ctl restart nexus-xray
+            ui_ok "已同步更新 Xray 节点出口路由"
         else
             rm -f "$tmp_x"
+            ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
         fi
     fi
 
@@ -200,17 +246,16 @@ apply_all_routing() {
         local patch tmp_s="${sb_cfg}.tmp"
         patch=$(build_singbox_routing_json)
         jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null
-        if [[ -s "$tmp_s" ]]; then
+        if [[ -s "$tmp_s" ]] && "${NEXUS_BIN}/sing-box" check -c "$tmp_s" >/dev/null 2>&1; then
+            ensure_nexus_user
+            chown "${NEXUS_USER}" "$tmp_s" 2>/dev/null || true
+            chmod 600 "$tmp_s"
             mv "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg" || return 1
-            chown "${NEXUS_USER}:${NEXUS_USER}" "$sb_cfg" 2>/dev/null || true
-            if "${NEXUS_BIN}/sing-box" check -c "$sb_cfg" >/dev/null 2>&1; then
-                service_ctl restart nexus-singbox
-                ui_ok "已同步更新 sing-box 节点出口路由"
-            else
-                ui_warn "sing-box 配置热更新校验失败，请检查 ${sb_cfg}"
-            fi
+            service_ctl restart nexus-singbox
+            ui_ok "已同步更新 sing-box 节点出口路由"
         else
             rm -f "$tmp_s"
+            ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
         fi
     fi
 }
@@ -243,18 +288,20 @@ configure_socks_outbound() {
                 ((idx++))
             done
         fi
-        printf "  ${C_GRAY}直接回车 = 全部节点 (含以后新建节点)${C_RESET}\n"
+        printf "  ${C_GRAY}直接回车 = 全部节点 (含以后新建) · 也可输入 xray / singbox${C_RESET}\n"
         local pick=""
         ui_ask "选择节点编号或回车全部应用" "all" pick
         if [[ "$pick" == "all" || -z "$pick" ]]; then
             scope="all"
+        elif [[ "$pick" == "xray" || "$pick" == "singbox" ]]; then
+            scope="$pick"
         elif [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#files[@]} )); then
             local bname
             bname="$(basename "${files[$((pick - 1))]}" .txt)"
-            if [[ "$bname" == xray_* ]]; then
-                scope="xray"
-            elif [[ "$bname" == singbox_* ]]; then
-                scope="singbox"
+            if [[ "$bname" =~ ^xray_([a-z0-9-]+)_([0-9]+)$ ]]; then
+                scope="xray-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+            elif [[ "$bname" =~ ^singbox_([a-z0-9-]+)_([0-9]+)$ ]]; then
+                scope="sb-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
             else
                 scope="all"
             fi
@@ -262,6 +309,9 @@ configure_socks_outbound() {
             ui_err "无效编号。"
             return 1
         fi
+    elif [[ ! "$scope" =~ ^(all|xray|singbox|(xray|sb)-[a-z0-9-]+-[0-9]+)$ ]]; then
+        ui_err "无效的作用范围: ${scope}"
+        return 1
     fi
 
     nx_available "$SOCKS_CONF" || return 1

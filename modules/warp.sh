@@ -47,7 +47,7 @@ EOF
 
     ensure_nexus_user
     for f in "$NEXUS_DIR/warp"/{wireproxy.conf,wgcf-account.toml,wgcf-profile.conf}; do
-        chown "$NEXUS_USER" "$f" && nx_record "$f" || return 1
+        chown "$NEXUS_USER" "$f" && chmod 600 "$f" && nx_record "$f" || return 1
     done
     create_service "nexus-warp" "${NEXUS_BIN}/wireproxy -c ${NEXUS_DIR}/warp/wireproxy.conf" "NexusNode Cloudflare WARP Local Outbound" || return 1
     sync_warp_routing "enable"

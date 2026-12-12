@@ -45,27 +45,54 @@ show_all_links() {
 
 show_service_logs() {
     ui_title '服务状态与日志'
-    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-        for svc in nexus-xray nexus-singbox nexus-warp; do
-            if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then
-                ui_ok "${svc}: 运行中"
+    local svc
+    for svc in nexus-xray nexus-singbox nexus-warp; do
+        if ui_service_active "$svc"; then
+            ui_ok "${svc}: 运行中"
+        else
+            ui_warn "${svc}: 未运行"
+        fi
+    done
+    echo ""
+    local svc_pick
+    ui_ask "查看日志的服务 (xray / singbox / warp / 回车跳过)" "" svc_pick
+    case "$svc_pick" in
+        xray|singbox|warp)
+            local target="nexus-${svc_pick}"
+            if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+                journalctl -u "$target" -n 40 --no-pager 2>/dev/null || true
             else
-                ui_warn "${svc}: 未运行"
+                local log_file="${NX_STATE}/log/${target}.log"
+                if [[ -f "$log_file" ]]; then
+                    tail -n 40 "$log_file" 2>/dev/null || true
+                else
+                    ui_warn "暂无日志文件: ${log_file}"
+                fi
             fi
-        done
-        echo ""
-        local svc_pick
-        ui_ask "查看日志的服务 (xray / singbox / warp / 回车跳过)" "" svc_pick
-        case "$svc_pick" in
-            xray)    journalctl -u nexus-xray -n 30 --no-pager 2>/dev/null || true ;;
-            singbox) journalctl -u nexus-singbox -n 30 --no-pager 2>/dev/null || true ;;
-            warp)    journalctl -u nexus-warp -n 30 --no-pager 2>/dev/null || true ;;
-        esac
-    else
-        for svc in nexus-xray nexus-singbox nexus-warp; do
-            rc-service "$svc" status 2>/dev/null || true
-        done
-    fi
+            ;;
+    esac
+}
+
+upgrade_cores() {
+    local target="${1:-all}" rc=0
+    ui_title '更新代理内核'
+    case "$target" in
+        xray)    upgrade_xray_binary || rc=1 ;;
+        singbox) upgrade_singbox_binary || rc=1 ;;
+        all|'')
+            if [[ ! -x "${NEXUS_BIN}/xray" && ! -x "${NEXUS_BIN}/sing-box" ]]; then
+                ui_warn "当前尚未安装 Xray-core 或 sing-box 内核。"
+                return 0
+            fi
+            upgrade_xray_binary || rc=1
+            upgrade_singbox_binary || rc=1
+            ;;
+        *)
+            ui_err "未知内核: ${target} (可选: xray | singbox | all)"
+            return 1
+            ;;
+    esac
+    return "$rc"
 }
 
 manage_nodes_menu() {
@@ -85,6 +112,7 @@ manage_nodes_menu() {
         fi
 
         ui_rule
+        ui_option u '更新代理内核' 'Xray-core / sing-box'
         ui_option d '删除指定节点' '' danger
         ui_option x '卸载 Xray-core' '' danger
         ui_option s '卸载 sing-box' '' danger
@@ -92,6 +120,10 @@ manage_nodes_menu() {
         local act
         ui_menu_read 0 act
         case "$act" in
+            u|U)
+                install_base_deps && upgrade_cores all
+                ui_pause
+                ;;
             d|D)
                 if [[ ${#files[@]} -eq 0 ]]; then
                     ui_warn "没有可删除的节点。"
@@ -141,6 +173,7 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   nexus doctor [--fix]               检查系统状态，--fix 尝试校时和重启节点
   nexus tune [status|restore]        查看网络调优菜单、状态或恢复原值
   nexus tune bbr|mild|fast|udp       预览调优方案并确认
+  nexus upgrade [xray|singbox]       平滑升级已安装的 Xray-core / sing-box 内核
   nexus links                        输出当前所有节点分享链接
   nexus rm [xray|singbox]            单独卸载指定内核的服务与配置
   nexus uninstall                    卸载本机已登记的 NexusNode 资源
@@ -247,6 +280,10 @@ handle_cli_args() {
             esac
             ;;
         tune) nx_tune "${1:-}" ;;
+        upgrade)
+            install_base_deps
+            upgrade_cores "${1:-all}"
+            ;;
         links)
             show_all_links
             ;;
@@ -380,6 +417,8 @@ fi
 # An uninstall must never bootstrap a new identity, account, directory or link.
 detect_environment
 case ${1:-} in
+    _restore-hops) nx_restore_hops; exit $? ;;
+    _reload-certs) nx_reload_certs "${2:-}"; exit $? ;;
     doctor) if [[ -z ${2:-} ]]; then nx_load_id || true; run_doctor false; exit $?; fi ;;
     tune) if [[ ${2:-} == status ]]; then nx_tune status; exit $?; fi ;;
     rm|uninstall) handle_cli_args "$@"; exit $? ;;

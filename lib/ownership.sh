@@ -234,6 +234,9 @@ nx_background() {
         [[ ! -e /proc/$pid/exe ]] && rm -f "$pidfile" || return 1
     fi
     if [[ $action != stop ]]; then
+        if [[ $svc == nexus-singbox ]] && declare -F nx_restore_hops >/dev/null 2>&1; then
+            nx_restore_hops 2>/dev/null || true
+        fi
         cmd=$(nx_service_cmd "$svc") || return 1
         local -a args
         read -ra args <<< "$cmd"

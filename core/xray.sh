@@ -27,6 +27,93 @@ ensure_xray_binary() {
     for file in "$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}; do nx_record "$file" || return 1; done
 }
 
+upgrade_xray_binary() {
+    if [[ ! -x "${NEXUS_BIN}/xray" ]]; then
+        ui_info "未安装 Xray-core，已跳过。"
+        return 0
+    fi
+    local file cfg="${NEXUS_DIR}/xray/config.json"
+    for file in "$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}; do nx_available "$file" || return 1; done
+    if [[ -e "$NX_SYSTEMD/nexus-xray.service" || -e "$NX_OPENRC/nexus-xray" ]]; then
+        nx_guard_service nexus-xray || return 1
+    fi
+
+    local cur_ver latest_ver arch wp_arch="64"
+    cur_ver=$("${NEXUS_BIN}/xray" version 2>/dev/null | awk 'NR==1{print $2}' || true)
+    latest_ver=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 5 --max-time 10 https://github.com/XTLS/Xray-core/releases/latest 2>/dev/null | awk -F'/v' '{print $NF}' || true)
+    if [[ -n "$latest_ver" && "$cur_ver" == "$latest_ver" ]]; then
+        ui_ok "Xray-core 已是最新版本 (v${cur_ver})"
+        return 0
+    fi
+
+    arch=$(uname -m)
+    case "$arch" in
+        aarch64|arm64) wp_arch="arm64-v8a" ;;
+        x86_64|amd64)  wp_arch="64" ;;
+    esac
+
+    local work was_active=0 new_ver=""
+    work=$(mktemp -d "$NX_STATE/upgrade.XXXXXX") || return 1
+    mkdir -p "$work/new" "$work/old" || { rm -rf -- "$work"; return 1; }
+
+    if ! run_step "下载最新 Xray-core ${latest_ver:+v${latest_ver} }与 Geo 规则库" "
+        curl -fsSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${wp_arch}.zip -o ${work}/xray.zip &&
+        unzip -qo ${work}/xray.zip xray geoip.dat geosite.dat -d ${work}/new/ &&
+        chmod +x ${work}/new/xray
+    "; then
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    new_ver=$("${work}/new/xray" version 2>/dev/null | awk 'NR==1{print $2}' || true)
+    if [[ -z "$new_ver" ]]; then
+        ui_err "新下载的 Xray-core 无法运行，已保留原版本。"
+        rm -rf -- "$work"
+        return 1
+    fi
+    if [[ -f "$cfg" ]] && ! XRAY_LOCATION_ASSET="${work}/new" "${work}/new/xray" run -test -c "$cfg" >/dev/null 2>&1; then
+        ui_err "新版 Xray-core (v${new_ver}) 与当前配置不兼容，已保留原版本。"
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    ui_service_active nexus-xray && was_active=1
+    for file in xray geoip.dat geosite.dat; do
+        if [[ -f "${NEXUS_BIN}/${file}" ]]; then
+            cp -a "${NEXUS_BIN}/${file}" "${work}/old/${file}" || { rm -rf -- "$work"; return 1; }
+        fi
+    done
+
+    local swapped=1
+    for file in xray geoip.dat geosite.dat; do
+        if ! mv -f "${work}/new/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+            swapped=0
+            break
+        fi
+    done
+
+    if (( swapped )) && (( was_active )); then
+        if ! service_ctl restart nexus-xray >/dev/null 2>&1; then
+            swapped=0
+        fi
+    fi
+
+    if (( ! swapped )); then
+        for file in xray geoip.dat geosite.dat; do
+            if [[ -f "${work}/old/${file}" ]]; then
+                mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
+            fi
+        done
+        (( was_active )) && service_ctl restart nexus-xray >/dev/null 2>&1 || true
+        rm -rf -- "$work"
+        ui_err "Xray-core 更新后启动失败，已自动回退到原版本。"
+        return 1
+    fi
+
+    rm -rf -- "$work"
+    ui_ok "Xray-core 已更新: v${cur_ver:-未知} -> v${new_ver}"
+}
+
 build_xray_outbounds() {
     local j
     j=$(build_xray_routing_json)
@@ -89,14 +176,16 @@ EOF
 
 deploy_xray_service() {
     local port="$1"
-    if ! "${NEXUS_BIN}/xray" run -test -c "${NEXUS_DIR}/xray/config.json" >/dev/null 2>&1; then
+    local cfg="${NEXUS_DIR}/xray/config.json"
+    if ! "${NEXUS_BIN}/xray" run -test -c "$cfg" >/dev/null 2>&1; then
         ui_err "Xray 配置文件校验失败："
-        "${NEXUS_BIN}/xray" run -test -c "${NEXUS_DIR}/xray/config.json" || true
+        "${NEXUS_BIN}/xray" run -test -c "$cfg" || true
         return 1
     fi
-    nx_record "$NEXUS_DIR/xray/config.json" || return 1
+    ensure_nexus_user
+    chown "$NEXUS_USER" "$cfg" && chmod 600 "$cfg" && nx_record "$cfg" || return 1
     open_firewall_port "$port" "tcp"
-    create_service "nexus-xray" "${NEXUS_BIN}/xray run -c ${NEXUS_DIR}/xray/config.json" "NexusNode Xray Service"
+    create_service "nexus-xray" "${NEXUS_BIN}/xray run -c ${cfg}" "NexusNode Xray Service"
 }
 
 # Usage: deploy_xray_node [vision|xhttp|tcp-tls|ws-tls|grpc-tls|trojan] [port] [sni]
@@ -168,12 +257,13 @@ deploy_xray_node() {
         fi
 
         if [[ -z "$sni" ]]; then
-            benchmark_sni sni
-            if [[ "$NON_INTERACTIVE" != "true" ]]; then
-                ui_ask "确认或修改伪装 SNI 域名" "$sni" sni
+            prompt_camouflage_sni sni 1
+        else
+            sni="$(validate_sni "$sni")" || return 1
+            if ! is_allowed_reality_sni "$sni"; then
+                ui_warn "手动指定的域名属于不推荐用于 Reality 的类型: ${sni}"
             fi
         fi
-        sni="$(validate_sni "$sni")" || return 1
     fi
 
     local tag="xray-${mode}-${port}"

@@ -80,11 +80,11 @@ open_firewall_port() {
     local proto="${2:-tcp}"
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
+        ufw allow "${port/-/:}/${proto}" >/dev/null 2>&1 || true
     fi
 
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port="${port/:/-}/${proto}" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
 }
@@ -102,6 +102,10 @@ create_service() {
 
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
         unit="$NX_SYSTEMD/$svc_name.service"
+        local pre_line=""
+        if [[ "$svc_name" == "nexus-singbox" ]]; then
+            pre_line="ExecStartPre=+-/usr/bin/env bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _restore-hops"$'\n'
+        fi
         cat > "$unit" <<EOF || return 1
 # NexusNode $NX_ID
 [Unit]
@@ -115,7 +119,7 @@ User=${NEXUS_USER}
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=true
-ExecStart=${exec_cmd}
+${pre_line}ExecStart=${exec_cmd}
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=1048576
@@ -129,6 +133,10 @@ EOF
         local log_dir="$NX_STATE/log" log="$NX_STATE/log/$svc_name.log"
         nx_available "$log" inode && touch "$log" && nx_record "$log" inode || return 1
         unit="$NX_OPENRC/$svc_name"
+        local pre_hook=""
+        if [[ "$svc_name" == "nexus-singbox" ]]; then
+            pre_hook="start_pre() { bash \"${SCRIPT_DIR:-$NX_APP}/nexus.sh\" _restore-hops 2>/dev/null || true; }"$'\n\n'
+        fi
         cat > "$unit" <<EOF || return 1
 #!/sbin/openrc-run
 # NexusNode $NX_ID
@@ -140,7 +148,7 @@ pidfile="$NX_RUN/$svc_name-$NX_ID.pid"
 output_log="${log_dir}/${svc_name}.log"
 error_log="${log_dir}/${svc_name}.log"
 
-depend() {
+${pre_hook}depend() {
     need net
     after firewall
 }

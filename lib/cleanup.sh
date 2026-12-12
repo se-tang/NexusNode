@@ -115,10 +115,11 @@ nx_confirm() {
 }
 
 nx_delete_node() {
-    local link=$1 name=${1##*/} key port dir field cfg tmp count
-    [[ $name =~ ^(xray|singbox)_[a-z0-9-]+_([1-9][0-9]{0,4})\.txt$ ]] || { ui_warn '无法识别节点，已保留。'; return 1; }
-    key=${BASH_REMATCH[1]}; port=${BASH_REMATCH[2]}
-    if [[ $key == xray ]]; then dir=xray; field=port; else dir=sing-box; field=listen_port; fi
+    local link=$1 name=${1##*/} key mode port dir field cfg tmp count node_tag=""
+    [[ $name =~ ^(xray|singbox)_([a-z0-9-]+)_([1-9][0-9]{0,4})\.txt$ ]] || { ui_warn '无法识别节点，已保留。'; return 1; }
+    key=${BASH_REMATCH[1]}; mode=${BASH_REMATCH[2]}; port=${BASH_REMATCH[3]}
+    if [[ $key == xray ]]; then dir=xray; field=port; node_tag="xray-${mode}-${port}"
+    else dir=sing-box; field=listen_port; node_tag="sb-${mode}-${port}"; fi
     cfg="$NEXUS_DIR/$dir/config.json"
     if ! nx_owned "$link" || ! nx_owned "$cfg" || ! nx_guard_service "nexus-$key"; then
         ui_warn '节点或服务归属不明，已取消删除。'; return 1
@@ -134,7 +135,7 @@ nx_delete_node() {
     nx_confirm "删除节点 ${name%.txt}？" || return 0
     tmp=$(mktemp "$cfg.XXXXXX") || return 1
     if ! jq --arg k "$field" --argjson p "$port" '.inbounds |= map(select(.[$k] != $p))' "$cfg" > "$tmp" ||
-       ! chown "$NEXUS_USER" "$tmp" || ! mv "$tmp" "$cfg"; then
+       ! chown "$NEXUS_USER" "$tmp" || ! chmod 600 "$tmp" || ! mv "$tmp" "$cfg"; then
         rm -f "$tmp"; ui_err '更新配置失败。'; return 1
     fi
     nx_record "$cfg" && nx_remove "$link" || return 1
@@ -142,6 +143,15 @@ nx_delete_node() {
         for tmp in "$NEXUS_DIR/$dir/certs/$port"/{cert,key}.pem; do nx_remove "$tmp" || return 1; done
         nx_trim "$NEXUS_DIR/$dir/certs/$port" || return 1
         nx_clear_hops "$port" || return 1
+    fi
+    if declare -F load_socks_outbound >/dev/null 2>&1; then
+        load_socks_outbound
+        if [[ "$SOCKS_OUT_SCOPE" == "$node_tag" ]]; then
+            nx_remove "$SOCKS_CONF" 2>/dev/null || true
+            apply_all_routing
+            ui_ok "已删除节点 ${name%.txt} 并清理其专属 SOCKS5 出口规则"
+            return 0
+        fi
     fi
     service_ctl restart "nexus-$key" && ui_ok "已删除节点 ${name%.txt}" || { ui_err '配置已更新，服务重启失败。'; return 1; }
 }
