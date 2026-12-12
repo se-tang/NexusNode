@@ -31,9 +31,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 
 首次运行会安装到 `/opt/NexusNode/managed/` 并打开面板。以后输入 `nx` 或 `nexus` 即可进入。重新执行上方命令会检查 `main` 分支，有新提交时更新脚本。
 
-> [!IMPORTANT]
-> **从旧版升级，或服务器上已有 `nx` 命令？** 安装器会保留已有的同名命令。可直接运行 `bash /opt/NexusNode/managed/nexus.sh` 打开新版。
-
 <a name="panel"></a>
 
 ## 🖥️ 双核面板
