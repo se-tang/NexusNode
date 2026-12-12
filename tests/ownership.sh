@@ -7,6 +7,7 @@ source lib/ui.sh
 source lib/ownership.sh
 source lib/env.sh
 source lib/cleanup.sh
+source modules/tune.sh
 root=$(mktemp -d)
 child=''
 finish() {
@@ -66,7 +67,14 @@ mv "$root/old-command" "$NX_COMMANDS/nexus"
 mkdir -m 700 "$NX_STATE/.panel-$NX_ID"
 touch "$NX_STATE/.panel-$NX_ID"/{mode,stable}
 id1=$NX_ID
+old=$NX_APP/modules/migrate.sh
+owned "$old"
+echo modified >> "$old"
+reject nx_retire_old_module
+[[ -f $old ]]
+nx_record "$old"
 nx_install_app "$root/stage"
+[[ ! -e $old && ! -e $(nx_receipt "$old") ]]
 [[ $NX_ID == "$id1" ]]
 for svc in nexus-xray nexus-singbox; do create_service "$svc" "$(nx_service_cmd "$svc")" demo; done
 owned "$NEXUS_BIN/xray"; owned "$NEXUS_BIN/sing-box"

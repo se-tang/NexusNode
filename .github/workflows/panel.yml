@@ -16,7 +16,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Offline tests
-        run: bash tests/update.sh
+        run: |
+          bash tests/tune.sh
+          bash tests/update.sh
       - name: Sign and publish changed management scripts
         env:
           PANEL_SIGNING_KEY: ${{ secrets.PANEL_SIGNING_KEY }}

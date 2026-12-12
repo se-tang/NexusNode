@@ -55,7 +55,7 @@ if [[ -z "$DIR" || ! -f "$DIR/nexus.sh" || ! -f "$DIR/lib/ui.sh" || ! -f "$DIR/c
         exec bash "$INSTALL_DIR/nexus.sh" "$@"
     fi
     # Managed panels handle stable updates themselves, including when offline.
-    if [[ -f $INSTALL_DIR/lib/update.sh && -f $INSTALL_DIR/nexus.sh ]] &&
+    if [[ -f $INSTALL_DIR/lib/update.sh && -f $INSTALL_DIR/nexus.sh && -f $INSTALL_DIR/modules/tune.sh ]] &&
         grep -q "^PANEL_KEY='[A-Za-z0-9]" "$INSTALL_DIR/lib/update.sh"; then
         exec bash "$INSTALL_DIR/nexus.sh" "$@"
     fi

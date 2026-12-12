@@ -75,6 +75,8 @@ uninstall_all() {
     for f in "${nx_app_files[@]}" .version; do
         if [[ -e $(nx_receipt "$NX_APP/$f") ]]; then nx_available "$NX_APP/$f" || return 1; fi
     done
+    nx_retire_old_module || return 1
+    nx_tune_cleanup || return 1
     for key in xray singbox warp; do nx_remove_component "$key" || failed=1; done
     if (( failed )); then ui_warn '部分资源已保留，管理命令和安装记录仍可用于重试。'; return 1; fi
     for f in "$NX_SYSCTL" "$NEXUS_DIR/socks_outbound.conf"; do nx_remove "$f" || failed=1; done

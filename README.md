@@ -56,6 +56,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | --- | --- |
 | 部署节点 | `1` 或 `2`，再选下方对应的协议编号 |
 | 查看服务状态与日志 | `3` → `4` |
+| 导出本地备份 | `3` → `5`，备份含密钥，请妥善保管 |
+| 网络性能调优 | `3` → `6`，查看 BBR、默认队列和出口队列 |
 | 查看节点链接或删除指定节点 | `4` 查看，进入后按 `d` 删除 |
 | [面板更新](assets/terminal-update.png) | `U` 查看版本、重新检查或切换自动更新 |
 | 退出或返回上一级 | `0` |
@@ -107,10 +109,23 @@ Xray-core 会先检查该域名已有的证书。没有可复用的证书时，�
 | 汇总节点 | `nx links` | 打印本机保存的分享链接，请勿公开输出 |
 | 管理 WARP | `nx warp enable` / `nx warp disable` | 开启或关闭 WARP 分流 |
 | 管理 SOCKS5 出口 | `nx socks` / `nx socks off` | 交互输入出口信息，或清除配置 |
-| 诊断与修复 | `nx doctor` | 调整系统网络参数，尝试同步时间并重启相关服务 |
+| 检查系统 | `nx doctor` | 查看系统时间、服务和网络参数 |
+| 尝试修复 | `nx doctor --fix` | 尝试校时并重启已部署的节点服务 |
+| 本地备份 | `nx backup [文件]` | 默认保存在 `/root`，已有文件不会被覆盖 |
+| 网络调优 | `nx tune` | `nx tune status` 只查看，`nx tune restore` 可恢复 |
 
-> [!WARNING]
-> 工具箱默认选中 **`3` 系统诊断与修复**。直接回车会执行修复，包括修改 BBR、UDP 缓冲和 IP 转发设置。只想看状态，请明确输入 **`4`**。
+<details>
+<summary>⚡ 网络性能调优 · 工具箱 3 → 6</summary>
+
+打开页面不会改变网络。先看当前拥塞控制和出口队列，选择方案后核对变更，按回车取消。应用需要 `sysctl` 和 `flock`。显示出口队列还需要 `ip` 和 `tc`。
+
+- **BBR + FQ** 只调整拥塞控制和默认队列，也可选择 FQ_CODEL 或 FQ_PIE。保留当前网卡队列，不更换内核。
+- **温和 / 高吞吐** 同时调整 TCP 收发上限。按内存分档，温和档目标为 4–32 MiB，高吞吐档为 8–64 MiB。保留更高的原始上限。高吞吐档可能增加内存压力。
+- **UDP / QUIC** 单独调整系统套接字收发上限。内存不超过 128 MiB 时跳过缓冲调优。
+
+调优影响整个系统。原值与开机配置一起记录在 `/etc/sysctl.d/99-nexusnode-tuning.conf`。恢复和卸载时保留外部修改。旧版诊断没有保存历史原值，恢复范围从本次调优开始。旧面板如未显示新入口，请重新执行一次顶部安装命令。
+
+</details>
 
 <details>
 <summary>⌨️ 用命令行选择内核与协议</summary>
@@ -131,7 +146,7 @@ Xray-core 会先检查该域名已有的证书。没有可复用的证书时，�
 
 - [安装引导](./install.sh) · [菜单与 CLI](./nexus.sh) · [终端渲染](./lib/ui.sh)
 - [Xray-core](./core/xray.sh) · [sing-box](./core/singbox.sh) · [环境与服务](./lib/env.sh) · [网络与证书](./lib/net.sh)
-- [WARP](./modules/warp.sh) · [SOCKS5 出口](./modules/socks_out.sh) · [诊断](./modules/doctor.sh)
+- [WARP](./modules/warp.sh) · [SOCKS5 出口](./modules/socks_out.sh) · [诊断](./modules/doctor.sh) · [网络调优](./modules/tune.sh)
 
 </details>
 

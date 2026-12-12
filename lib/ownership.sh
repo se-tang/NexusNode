@@ -110,14 +110,23 @@ nx_register_commands() {
     done
 }
 
-nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net,update}.sh core/{xray,singbox}.sh modules/{doctor,migrate,socks_out,warp}.sh)
+nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net,update}.sh core/{xray,singbox}.sh modules/{doctor,tune,socks_out,warp}.sh)
 
 nx_install_app() {
     local src=$1 rel
     nx_init || return 1
     nx_directory "${NX_APP%/*}" && nx_directory "$NX_APP" || return 1
     for rel in lib core modules; do nx_directory "$NX_APP/$rel" || return 1; done
-    nx_replace_app "$src"
+    local old="$NX_APP/modules/migrate.sh"
+    if [[ -e $(nx_receipt "$old") ]]; then nx_available "$old" || return 1; fi
+    nx_replace_app "$src" || return 1
+    nx_retire_old_module
+}
+
+# An old installation may still own the discontinued module. Keep local edits.
+nx_retire_old_module() {
+    local old="$NX_APP/modules/migrate.sh"
+    if [[ -e $(nx_receipt "$old") ]]; then nx_remove "$old" || return 1; fi
 }
 
 # Keep the old inodes and their receipts together until the startup probe succeeds.
