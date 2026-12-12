@@ -145,11 +145,15 @@ ui_option() {
     printf '\n'
 }
 
-ui_menu_read() {
-    local reply
-    local hint="回车选 $1    0 ${3:-返回}"
+ui_menu_prompt() {
+    local hint="回车选 $1    0 ${2:-返回}"
     [[ $1 == 0 ]] && hint='回车或 0 返回'
     printf '\n  %s%s%s\n  %s%snx %s›%s ' "$C_GRAY" "$hint" "$C_RESET" "$C_BOLD" "$C_PURPLE" "$C_CYAN" "$C_RESET"
+}
+
+ui_menu_read() {
+    local reply
+    ui_menu_prompt "$1" "${3:-返回}"
     read -r reply || exit 0
     printf -v "$2" '%s' "${reply:-$1}"
 }
@@ -184,6 +188,7 @@ ui_header() {
         0) summary="${C_YELLOW}暂未运行" ;;
     esac
     printf '    %s%s  %s%d 节点%s\n' "$summary" "$C_RESET" "$C_GRAY" "$((xn+sn))" "$C_RESET"
+    if declare -F pu_line >/dev/null; then pu_line "$UI_WIDTH"; fi
     os=$(sed -nE 's/^PRETTY_NAME="?([^"]*)"?$/\1/p' /etc/os-release 2>/dev/null | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//')
     arch=$(uname -m); kernel=$(uname -r | cut -d- -f1)
     printf '  %s%.16s  /  %s' "$C_GRAY" "${os:-Linux}" "$arch"

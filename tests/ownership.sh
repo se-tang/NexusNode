@@ -63,6 +63,8 @@ reject uninstall_all
 [[ $(readlink "$NX_COMMANDS/nexus") == "$NX_COMMANDS/xray" && -f $NX_APP/nexus.sh ]]
 unlink "$NX_COMMANDS/nexus"
 mv "$root/old-command" "$NX_COMMANDS/nexus"
+mkdir -m 700 "$NX_STATE/.panel-$NX_ID"
+touch "$NX_STATE/.panel-$NX_ID"/{mode,stable}
 id1=$NX_ID
 nx_install_app "$root/stage"
 [[ $NX_ID == "$id1" ]]

@@ -29,7 +29,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/install.sh)
 ```
 
-首次运行会安装到 `/opt/NexusNode/managed/` 并打开面板。以后输入 `nx` 或 `nexus` 即可进入。重新执行上方命令会检查 `main` 分支，有新提交时更新脚本。
+首次运行会安装到 `/opt/NexusNode/managed/` 并打开面板。以后输入 `nx` 或 `nexus` 即可进入。已使用安装标识的旧版用户，重新执行上方命令一次即可接入更新检查。
 
 <a name="panel"></a>
 
@@ -57,7 +57,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | 部署节点 | `1` 或 `2`，再选下方对应的协议编号 |
 | 查看服务状态与日志 | `3` → `4` |
 | 查看节点链接或删除指定节点 | `4` 查看，进入后按 `d` 删除 |
+| [面板更新](assets/terminal-update.png) | `U` 查看版本、重新检查或切换自动更新 |
 | 退出或返回上一级 | `0` |
+
+**面板更新** · 打开面板时后台检查稳定版，结果缓存 6 小时。按 `U` 或 `u` → `1` 可立即复查。签名版首次打开时可选择自动更新，回车默认仅提醒。更新只替换管理脚本，保留节点配置和运行中的服务。
+
+截图中的版本号仅作演示。未内置公钥的版本只提供更新提示，详见[发布配置](docs/panel-release.md)。
 
 <a name="cores"></a>
 

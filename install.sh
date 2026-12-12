@@ -9,7 +9,6 @@ set -eo pipefail
 REPO_TAR_URL="https://github.com/se-tang/NexusNode/archive/refs/heads/main.tar.gz"
 REPO_ATOM_URL="https://github.com/se-tang/NexusNode/commits/main.atom"
 INSTALL_DIR="/opt/NexusNode/managed"
-VERSION_FILE="${INSTALL_DIR}/.version"
 
 fetch_remote_sha() {
     local sha=""
@@ -32,6 +31,7 @@ download_and_exec() {
         exit 1
     fi
     local stage
+    if [[ $sha =~ ^[0-9a-f]{40}$ ]]; then REPO_TAR_URL="https://github.com/se-tang/NexusNode/archive/$sha.tar.gz"; fi
     stage=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$stage"' EXIT
     if curl -fsSL --connect-timeout 5 --max-time 30 "$REPO_TAR_URL" | tar -xz -C "$stage" --strip-components=1; then
@@ -54,20 +54,13 @@ if [[ -z "$DIR" || ! -f "$DIR/nexus.sh" || ! -f "$DIR/lib/ui.sh" || ! -f "$DIR/c
         [[ -f $INSTALL_DIR/lib/cleanup.sh ]] || { echo '未找到受管理的安装，已保留旧版资源。'; exit 1; }
         exec bash "$INSTALL_DIR/nexus.sh" "$@"
     fi
-    local_sha=""
-    [[ -f "$VERSION_FILE" ]] && local_sha="$(tr -d '[:space:]' < "$VERSION_FILE")"
-    remote_sha="$(fetch_remote_sha)"
-
-    if [[ -f "$INSTALL_DIR/nexus.sh" && -f "$INSTALL_DIR/lib/ui.sh" && -f "$INSTALL_DIR/core/xray.sh" && -f "$INSTALL_DIR/core/singbox.sh" ]]; then
-        if [[ -z "$remote_sha" || "$local_sha" == "$remote_sha" ]]; then
-            exec bash "${INSTALL_DIR}/nexus.sh" "$@"
-        fi
-        printf "\033[38;5;51m⠋\033[0m 检测到新版本，正在同步更新 NexusNode...\n"
-        download_and_exec "$remote_sha" "$@"
-    else
-        printf "\033[38;5;51m⠋\033[0m 首次运行，正在安装 NexusNode v2.0 到 %s...\n" "$INSTALL_DIR"
-        download_and_exec "$remote_sha" "$@"
+    # Managed panels handle stable updates themselves, including when offline.
+    if [[ -f $INSTALL_DIR/lib/update.sh && -f $INSTALL_DIR/nexus.sh ]] &&
+        grep -q "^PANEL_KEY='[A-Za-z0-9]" "$INSTALL_DIR/lib/update.sh"; then
+        exec bash "$INSTALL_DIR/nexus.sh" "$@"
     fi
+    printf '  正在安装 NexusNode 管理面板…\n'
+    download_and_exec "$(fetch_remote_sha)" "$@"
 fi
 
 chmod +x "${DIR}/nexus.sh" 2>/dev/null || true

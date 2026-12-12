@@ -21,6 +21,14 @@ source "${SCRIPT_DIR}/modules/migrate.sh"
 source "${SCRIPT_DIR}/core/xray.sh"
 source "${SCRIPT_DIR}/core/singbox.sh"
 
+source "${SCRIPT_DIR}/lib/update.sh"
+
+if [[ ${1:-} == --panel-probe ]]; then
+    declare -F pu_start pu_menu pu_line >/dev/null || exit 1
+    printf '%s %s %s %s\n' "$PU_PROJECT" "$PANEL_VERSION" "$PANEL_REV" "$PANEL_KEY"
+    exit 0
+fi
+
 export NON_INTERACTIVE="false"
 
 show_all_links() {
@@ -348,13 +356,21 @@ main_tui() {
         ui_option 3 '进阶工具箱' '分流、诊断、日志与迁移'
         ui_option 4 '节点管理' '查看链接、删除节点与内核'
         ui_option 5 '卸载 NexusNode' '仅清理本机登记的资源' danger
-        ui_menu_read 1 choice 退出
+        if [[ -n ${PU_PID:-} ]]; then
+            ui_menu_prompt 1 退出
+            if pu_refresh; then continue; fi
+            read -r choice || exit 0
+            choice=${choice:-1}
+        else
+            ui_menu_read 1 choice 退出
+        fi
         case "$choice" in
+            u|U) pu_menu ;;
             1) tui_xray_menu ;;
             2) tui_singbox_menu ;;
             3) tui_ops_menu ;;
             4) manage_nodes_menu ;;
-            5) if nx_confirm '卸载本次安装的服务、节点和配置？'; then uninstall_all; exit $?; fi ;;
+            5) pu_finish; if nx_confirm '卸载本次安装的服务、节点和配置？'; then uninstall_all; exit $?; fi ;;
             0) exit 0 ;;
             *) ui_warn "无效选项" ; sleep 1 ;;
         esac
@@ -375,5 +391,6 @@ nx_init && nx_prepare_dirs && nx_register_commands "$SCRIPT_DIR" || { ui_err '�
 if [[ $# -gt 0 ]]; then
     handle_cli_args "$@"
 else
+    pu_start
     main_tui
 fi

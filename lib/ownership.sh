@@ -110,20 +110,52 @@ nx_register_commands() {
     done
 }
 
-nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net}.sh core/{xray,singbox}.sh modules/{doctor,migrate,socks_out,warp}.sh)
+nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net,update}.sh core/{xray,singbox}.sh modules/{doctor,migrate,socks_out,warp}.sh)
 
 nx_install_app() {
     local src=$1 rel
     nx_init || return 1
     nx_directory "${NX_APP%/*}" && nx_directory "$NX_APP" || return 1
     for rel in lib core modules; do nx_directory "$NX_APP/$rel" || return 1; done
-    for rel in "${nx_app_files[@]}" .version; do
-        [[ -f $src/$rel && ! -L $src/$rel ]] && nx_available "$NX_APP/$rel" || return 1
-    done
-    for rel in "${nx_app_files[@]}" .version; do
-        install -m 755 "$src/$rel" "$NX_APP/$rel" && nx_record "$NX_APP/$rel" || return 1
-    done
+    nx_replace_app "$src"
 }
+
+# Keep the old inodes and their receipts together until the startup probe succeeds.
+# This also protects the one-time bootstrap upgrade from a partial install.
+nx_replace_app() (
+    local src=$1 probe=${2:-:} rel f rec backup records rc=2
+    local -a changed=()
+    backup=$(mktemp -d "$NX_APP/.previous.XXXXXX") || exit 1
+    records=$(mktemp -d "$NX_STATE/receipts/.previous.XXXXXX") || { rmdir "$backup"; exit 1; }
+    trap 'rm -rf -- "$backup" "$records"' EXIT
+    mkdir -p "$backup"/{core,lib,modules} || exit 1
+    for rel in "${nx_app_files[@]}" .version; do
+        f=$NX_APP/$rel
+        [[ -f $src/$rel && ! -L $src/$rel ]] && nx_available "$f" || exit 1
+        rec=$(nx_receipt "$f") || exit 1
+        if [[ -e $f ]]; then ln "$f" "$backup/$rel" || exit 1; fi
+        if [[ -e $rec ]]; then ln "$rec" "$records/${rec##*/}" || exit 1; fi
+    done
+    trap '' INT TERM HUP
+    for rel in "${nx_app_files[@]}" .version; do
+        f=$NX_APP/$rel
+        install -m 755 "$src/$rel" "$backup/new" && nx_available "$f" && mv -f "$backup/new" "$f" || break
+        changed+=("$rel")
+        nx_record "$f" || break
+        if [[ $rel == .version ]] && "$probe" "$NX_APP/nexus.sh"; then exit 0; fi
+    done
+    for rel in "${changed[@]}"; do
+        f=$NX_APP/$rel
+        rec=$(nx_receipt "$f") || { rc=4; continue; }
+        if [[ -f $backup/$rel ]]; then mv -f "$backup/$rel" "$f" || rc=4
+        else rm -f "$f" || rc=4; fi
+        if [[ -f $records/${rec##*/} ]]; then
+            [[ $records/${rec##*/} -ef $rec ]] || mv -f "$records/${rec##*/}" "$rec" || rc=4
+        else rm -f "$rec" || rc=4; fi
+    done
+    if (( rc == 4 )); then trap - EXIT; fi
+    exit "$rc"
+)
 
 nx_service_cmd() {
     case $1 in

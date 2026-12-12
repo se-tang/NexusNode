@@ -88,6 +88,11 @@ uninstall_all() {
         if [[ -e $(nx_receipt "$NX_APP/$f") ]]; then nx_remove "$NX_APP/$f" || failed=1; fi
     done
     for f in "$NX_APP"/{core,lib,modules} "$NX_APP" "${NX_APP%/*}"; do nx_trim "$f" || failed=1; done
+    local update_dir="$NX_STATE/.panel-$NX_ID"
+    if [[ -d $update_dir && ! -L $update_dir && -O $update_dir && $(stat -c %a "$update_dir") == 700 ]]; then
+        rm -f "$update_dir"/{mode,stable}
+        rmdir "$update_dir" 2>/dev/null || failed=1
+    fi
     nx_remove "$NEXUS_LOG" inode || failed=1
     nx_trim "$NX_STATE/log" || failed=1
     if (( failed )) || ! rmdir "$NX_STATE/receipts" 2>/dev/null; then
