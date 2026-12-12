@@ -80,6 +80,7 @@ uninstall_all() {
     for key in xray singbox warp; do nx_remove_component "$key" || failed=1; done
     if (( failed )); then ui_warn '部分资源已保留，管理命令和安装记录仍可用于重试。'; return 1; fi
     for f in "$NX_SYSCTL" "$NEXUS_DIR/socks_outbound.conf"; do nx_remove "$f" || failed=1; done
+    # Older installs registered an empty backup directory. Only trim it if still empty.
     for f in "$NEXUS_DIR"/{links,backup} "$NEXUS_DIR" "$NEXUS_BIN"; do nx_trim "$f" || failed=1; done
     if (( failed )); then ui_warn '部分文件已保留，安装记录未删除。'; return 1; fi
     for f in "$NX_COMMANDS/nexus" "$NX_COMMANDS/nx"; do
@@ -103,7 +104,7 @@ uninstall_all() {
     fi
     rm -f "$NX_STATE/owner" && rmdir "$NX_STATE" || return 1
     ui_ok '已清理本次安装登记的服务和文件。'
-    ui_info '共享程序、系统账户、手动备份和未登记资源已保留。'
+    ui_info '共享程序、系统账户和未登记资源已保留。'
 }
 
 nx_confirm() {

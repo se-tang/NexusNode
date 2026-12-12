@@ -55,6 +55,9 @@ reject uninstall_all
 [[ ! -e $NX_STATE ]]
 nx_install_app "$root/stage"
 nx_prepare_dirs
+[[ ! -e $NEXUS_DIR/backup ]]
+# Simulate an old installation so uninstall must also trim its empty directory.
+nx_directory "$NEXUS_DIR/backup"
 nx_register_commands "$NX_APP"
 [[ -L $NX_COMMANDS/nexus && ! -L $NX_COMMANDS/nx ]]
 # Replacing either shortcut must leave both the replacement and the app intact.

@@ -33,7 +33,7 @@ detect_environment() {
 
 nx_prepare_dirs() {
     local dir
-    for dir in "$NEXUS_DIR" "$NEXUS_DIR"/{xray,xray/certs,sing-box,sing-box/certs,warp,backup,links}; do
+    for dir in "$NEXUS_DIR" "$NEXUS_DIR"/{xray,xray/certs,sing-box,sing-box/certs,warp,links}; do
         nx_directory "$dir" || return 1
     done
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signed panel releases. Local preferences and manifests are data, never shell code.
+# Stable panel releases. Local preferences and manifests are data, never shell code.
 PANEL_VERSION=2.0
 PANEL_REV=0
 PANEL_KEY=''
@@ -35,7 +35,7 @@ pu_mode() {
 pu_ask() {
     local answer
     pu_title
-    printf '  首次使用 · 面板更新偏好\n\n  打开时检查稳定版，结果缓存 6 小时。\n  仅更新管理脚本，不重启节点。\n\n  开启自动更新？[y/N]  '
+    printf '  首次使用 · 面板更新偏好\n\n  主面板缓存 6 小时，按 U 即时检查。\n  仅更新管理脚本，不重启节点。\n\n  开启自动更新？[y/N]  '
     read -r answer || exit 0
     case $answer in y|Y|yes|YES) pu_mode on ;; *) pu_mode off ;; esac
 }
@@ -48,8 +48,8 @@ pu_verify() {
     mapfile -t lines < "$file" || return 1
     [[ ${#lines[@]} == 3 ]] || return 1
     header=${lines[0]} signature=${lines[2]}
-    # An unkeyed bootstrap can only report the numeric version. Never install
-    # or display remote prose unless the embedded key verified the manifest.
+    # Only a pinned key authorizes a release archive or remote changelog.
+    # Otherwise the source must independently match the official main branch.
     if [[ -n $PANEL_KEY ]]; then
         [[ $signature =~ ^[A-Za-z0-9+/]+=*$ && ! ${lines[1]} =~ [[:cntrl:]] ]] || return 1
         openssl dgst -sha256 -verify <(printf '%s' "$PANEL_KEY" | openssl base64 -d -A) \
@@ -60,7 +60,14 @@ pu_verify() {
     [[ $project == "$PU_PROJECT" && $channel == stable && -z $extra &&
        $PU_NEW =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ && $PU_NEXT =~ ^[1-9][0-9]{0,11}$ &&
        $PU_COMMIT =~ ^[0-9a-f]{40}$ && $PU_HASH =~ ^[0-9a-f]{64}$ && $PU_SOURCE =~ ^[0-9a-f]{64}$ ]] || return 1
-    PU_NOTE=''
+    if [[ -z $PANEL_KEY ]]; then
+        if [[ $signature == unsigned ]]; then
+            [[ $PU_HASH =~ ^0{64}$ ]] || return 1
+        else
+            [[ $signature =~ ^[A-Za-z0-9+/]+=*$ && ! $PU_HASH =~ ^0{64}$ ]] || return 1
+        fi
+    fi
+    PU_HEADER=$header PU_NOTE=''
     if [[ -n $PANEL_KEY ]]; then PU_NOTE=${lines[1]}; fi
 }
 
@@ -70,8 +77,8 @@ pu_fetch() (
     trap 'rm -f "$tmp"' EXIT
     curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 3 --max-filesize 8192 \
         -o "$tmp" "$PU_URL/version" || exit 1
-    # Reject a replay of an older signed revision, even after the cache expires.
-    if [[ -n $PANEL_KEY ]] && pu_verify "$PU_DIR/stable"; then floor=$PU_NEXT; fi
+    # Reject a replay of an older revision, even after the cache expires.
+    if pu_verify "$PU_DIR/stable"; then floor=$PU_NEXT; fi
     pu_verify "$tmp" || exit 2
     (( PU_NEXT >= floor )) || exit 3
     touch "$tmp" && mv -f "$tmp" "$PU_DIR/stable"
@@ -102,7 +109,6 @@ pu_result() {
     elif (( PU_NEXT == PANEL_REV )) || { (( PANEL_REV == 0 )) && [[ $(pu_digest) == "$PU_SOURCE" ]]; }; then
         PU_STATUS=已是最新 PU_COLOR=$PU_OK
     else
-        if [[ -z $PANEL_KEY ]]; then PU_STATUS=发现新版; return 0; fi
         PU_AVAILABLE=1 PU_STATUS="可更新至 v$PU_NEW"
         [[ $PU_NEW != "$PANEL_VERSION" ]] || PU_STATUS="有新修订 r$PU_NEXT"
     fi
@@ -130,26 +136,40 @@ pu_finish() {
 # Never replace scripts from a background process or while a submenu is in use.
 pu_apply() (
     set -o pipefail
-    [[ -n $PANEL_KEY && $PU_AVAILABLE == 1 ]] || exit 1
-    local expected=$PU_HASH stage rel digest
+    [[ $PU_AVAILABLE == 1 ]] || exit 1
+    local expected=$PU_HEADER stage rel digest
     exec 9< "$PU_DIR" || exit 1
     flock -n 9 || exit 3
-    pu_cached && pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HASH" ]] &&
+    pu_cached && pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] &&
         (( PU_NEXT > PANEL_REV )) && pu_owned || exit 1
     if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
     stage=$(mktemp -d "$PU_DIR/stage.XXXXXX") || exit 1
     trap 'pu_clear_stage "$stage"' EXIT
-    curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 30 --max-filesize 2097152 \
-        -o "$stage/bundle" "$PU_URL/$PU_COMMIT.tar.gz" || exit 1
-    digest=$(sha256sum < "$stage/bundle") || exit 1
-    [[ ${digest%% *} == "$PU_HASH" ]] || exit 1
-    tar -xzf "$stage/bundle" -C "$stage" "${PU_FILES[@]}" || exit 1
+    if [[ -n $PANEL_KEY ]]; then
+        curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 30 --max-filesize 2097152 \
+            -o "$stage/bundle" "$PU_URL/$PU_COMMIT.tar.gz" || exit 1
+        digest=$(sha256sum < "$stage/bundle") || exit 1
+        [[ ${digest%% *} == "$PU_HASH" ]] || exit 1
+        tar -xzf "$stage/bundle" -C "$stage" "${PU_FILES[@]}" || exit 1
+    else
+        pu_stage_source "$stage" || exit 1
+    fi
     for rel in "${PU_FILES[@]}"; do
         [[ -f $stage/$rel && ! -L $stage/$rel ]] && bash -n "$stage/$rel" || exit 1
     done
+    if [[ -z $PANEL_KEY ]]; then
+        # The manifest cannot select a URL, a commit to execute or a public key.
+        [[ $(pu_digest "$stage") == "$PU_SOURCE" ]] || exit 5
+        # A first signing key must come from the verified main source. Verify
+        # its signature before running the probe. This scope is a subshell.
+        PANEL_KEY=$(sed -n "s/^PANEL_KEY='\([^']*\)'$/\1/p" "$stage/$PU_META") || exit 1
+        [[ -n $PANEL_KEY || $PU_HASH =~ ^0{64}$ ]] || exit 1
+        pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] || exit 1
+        sed -i "s/^PANEL_REV=0$/PANEL_REV=$PU_NEXT/" "$stage/$PU_META" || exit 1
+    fi
     pu_probe "$stage/$PU_ENTRY" && pu_owned || exit 1
     if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
-    pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HASH" ]] || exit 1
+    pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] || exit 1
     pu_replace "$stage"
 )
 
@@ -164,6 +184,7 @@ pu_install() {
         2) PU_STATUS=已回退至原版 ;;
         3) PU_STATUS=正在更新中 ;;
         4) PU_STATUS=回退异常请检查 ;;
+        5) PU_STATUS=源码与发布版本不符 ;;
         *) PU_STATUS=更新失败 ;;
     esac
     PU_COLOR=$PU_WARN
@@ -207,14 +228,13 @@ pu_details() {
     printf '  %s检查结果%s    %s%s%s\n' "$PU_DIM" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
     printf '  %s自动更新%s    %s\n  %s上次检查%s    %s\n' "$PU_DIM" "$PU_END" "$mode" "$PU_DIM" "$PU_END" "$PU_WHEN"
     pu_rule
-    if [[ -z $PANEL_KEY && $PU_ACTIVE == 1 ]]; then printf '  未内置公钥，当前仅提供版本提示。\n'; fi
     case $PU_STATUS in
         本地已修改) printf '  已保留本地修改，暂停更新。\n' ;;
         检查失败) printf '  无法连接发布源，继续使用本机版。\n' ;;
         已回退至原版) printf '  新版未通过启动检查，已恢复旧版。\n' ;;
         更新失败) printf '  下载或校验失败，保留原版。\n' ;;
         校验失败) printf '  发布信息或签名异常，暂停更新。\n' ;;
-        发现新版) printf '  请重跑带发布公钥的安装脚本。\n' ;;
+        源码与发布版本不符) printf '  已保留原版，请稍后按 1 复查。\n' ;;
         缺少依赖) printf '  检查需要 curl 和 openssl。\n' ;;
         非托管面板) printf '  请通过安装脚本打开受管面板。\n' ;;
         *) [[ -z $PU_NOTE ]] || printf '  %s\n' "$PU_NOTE" ;;
@@ -222,25 +242,30 @@ pu_details() {
     printf '  %s只更新管理脚本，不重启节点。%s\n\n' "$PU_DIM" "$PU_END"
     pu_option 1 重新检查
     if (( PU_AVAILABLE )); then pu_option 2 立即更新; fi
-    if [[ -n $PANEL_KEY && $PU_ACTIVE == 1 ]]; then pu_option 3 "${action}自动更新"; fi
+    if [[ $PU_ACTIVE == 1 ]]; then pu_option 3 "${action}自动更新"; fi
     pu_option 0 返回主面板
 }
 
-pu_menu() {
-    local reply answer mode
+pu_menu_check() {
+    printf '  正在检查稳定版…\n'
+    # Share a live startup request. Reap a check that finished in another menu.
+    if [[ -n $PU_PID ]] && ! kill -0 "$PU_PID" 2>/dev/null; then pu_finish; fi
+    if [[ -z $PU_PID ]]; then pu_check force; fi
     pu_finish
+}
+
+pu_menu() {
+    local reply mode
+    pu_menu_check
     while true; do
         pu_details
         pu_prompt
         read -r reply || exit 0
         case $reply in
             0|'') return 0 ;;
-            1) printf '  正在检查稳定版…\n'; pu_check force; pu_finish ;;
-            2) (( PU_AVAILABLE )) || continue
-               printf '  更新并重新打开面板？[y/N]  '
-               read -r answer || exit 0
-               case $answer in y|Y|yes|YES) pu_install manual ;; esac ;;
-            3) [[ -n $PANEL_KEY && $PU_ACTIVE == 1 ]] || continue
+            1) pu_menu_check ;;
+            2) pu_install manual ;;
+            3) [[ $PU_ACTIVE == 1 ]] || continue
                mode=on; [[ $PU_AUTO != on ]] || mode=off
                pu_mode "$mode" || PU_STATUS=设置保存失败 ;;
         esac
@@ -264,7 +289,7 @@ pu_probe() {
     result=$(bash "$1" --panel-probe) && [[ $result == "$PU_PROJECT $PU_NEW $PU_NEXT $PANEL_KEY" ]]
 }
 
-PU_ENTRY=nexus.sh PU_FILES=("${nx_app_files[@]}")
+PU_ENTRY=nexus.sh PU_META=lib/update.sh PU_FILES=("${nx_app_files[@]}")
 PU_ACCENT=$C_CYAN PU_DIM=$C_GRAY PU_WARN=$C_YELLOW PU_OK=$C_GREEN PU_END=$C_RESET
 pu_title() { ui_title 面板更新; }
 pu_rule() { ui_rule; }
@@ -274,7 +299,13 @@ pu_identify() {
     [[ $SCRIPT_DIR == "$NX_APP" ]] && nx_load_id || return 1
     PU_ID=$NX_ID PU_ROOT=$NX_STATE PU_EXE=$NX_APP/nexus.sh
 }
-pu_digest() { (cd "$NX_APP" && sha256sum "${PU_FILES[@]}" | sha256sum | cut -d' ' -f1); }
+pu_stage_source() {
+    local stage=$1
+    curl -qfsS --proto '=https' --connect-timeout 5 --max-time 30 --max-filesize 8388608 \
+        -o "$stage/bundle" 'https://codeload.github.com/se-tang/NexusNode/tar.gz/refs/heads/main' || return 1
+    tar -xzf "$stage/bundle" -C "$stage" --strip-components=1 "${PU_FILES[@]/#/NexusNode-main/}"
+}
+pu_digest() { (cd "${1:-$NX_APP}" && sha256sum "${PU_FILES[@]}" | sha256sum | cut -d' ' -f1); }
 pu_owned() {
     local f
     nx_load_id && [[ $NX_ID == "$PU_ID" ]] && grep -Fxq "PANEL_REV=$PANEL_REV" "$NX_APP/lib/update.sh" || return 1

@@ -4,9 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source lib/ui.sh
 source lib/ownership.sh
+source lib/cleanup.sh
 source modules/tune.sh
 source modules/doctor.sh
-source <(sed -n '/^nx_backup() (/,/^)/p; /^print_cli_help() {/,/^}/p; /^tui_ops_menu() {/,/^}/p' nexus.sh)
+source <(sed -n '/^print_cli_help() {/,/^}/p; /^tui_ops_menu() {/,/^}/p' nexus.sh)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 NX_STATE=$root/state NEXUS_BIN=$root/state/bin NEXUS_LOG=$root/state/log/install.log
@@ -39,15 +40,30 @@ run_doctor false > "$root/diagnostic"
 grep -q 'mq/fq_codel' "$root/diagnostic"
 print_cli_help > "$root/help"
 tui_ops_menu <<< 0 > "$root/ops"
-! grep -Ei 'migrate|迁移|SSH' "$root/ops" "$root/help" || exit 1
-grep -q '网络性能调优' "$root/ops"
+! grep -Ei 'migrate|迁移|SSH|backup|备份' "$root/ops" "$root/help" || exit 1
+grep -Eq '\[5\].*网络性能调优' "$root/ops"
+grep -Eq '\[6\].*设置 SOCKS5 出口' "$root/ops"
+grep -Eq '\[7\].*清除 SOCKS5 出口' "$root/ops"
+! grep -Fq '[8]' "$root/ops" || exit 1
 [[ ! -e modules/migrate.sh ]]
 for f in "${nx_app_files[@]}"; do [[ -f $f ]]; done
-echo fixture > "$NEXUS_DIR/info"
-nx_backup "$root/my backup.tar.gz"
-[[ $(stat -c %a "$root/my backup.tar.gz") == 600 ]]
-tar -tzf "$root/my backup.tar.gz" | grep -q /info
-reject nx_backup "$root/my backup.tar.gz"
+(
+    ui_pause() { :; }
+    nx_tune() { action=tune; }
+    install_base_deps() { :; }
+    configure_socks_outbound() { action=set; }
+    disable_socks_outbound() { action=clear; }
+    action=none
+    tui_ops_menu <<< 5
+    [[ $action == tune ]]
+    tui_ops_menu <<< 6
+    [[ $action == set ]]
+    action=none
+    tui_ops_menu <<< $'7\n'
+    [[ $action == none ]]
+    tui_ops_menu <<< $'7\ny'
+    [[ $action == clear ]]
+) > /dev/null
 nx_tune_change mild <<< ''
 mem_mb=128 reject nx_tune_change fast <<< y
 fail_key=net.core.default_qdisc reject nx_tune_change mild <<< y
@@ -73,4 +89,4 @@ nx_tune_cleanup
 echo keep > "$conf"
 reject nx_tune_change mild <<< y
 [[ $(<"$conf") == keep ]]
-echo 'Tuning and local backup tests passed.'
+echo 'Tuning and toolbox tests passed.'

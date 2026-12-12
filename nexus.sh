@@ -127,21 +127,6 @@ manage_nodes_menu() {
     done
 }
 
-# Local backups live outside the node directory and are never removed on uninstall.
-nx_backup() (
-    local out=${1:-/root/nexusnode-$(date +%Y%m%d-%H%M%S).tar.gz} tmp
-    ui_title '导出节点备份'
-    umask 077
-    tmp=$(mktemp -- "${out}.XXXXXX") || { ui_err '无法创建本地备份'; exit 1; }
-    trap 'rm -f -- "$tmp"' EXIT
-    if ! tar -czf "$tmp" -C / "${NEXUS_DIR#/}" || ! ln -T -- "$tmp" "$out" 2>/dev/null; then
-        ui_err '导出失败，请检查路径和已有文件'; exit 1
-    fi
-    ui_ok '本地备份已保存'
-    printf '  %s%s%s\n' "$C_GRAY" "$out" "$C_RESET"
-    ui_info '备份含节点密钥，请妥善保管。'
-)
-
 print_cli_help() {
     cat <<EOF
 NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
@@ -154,7 +139,6 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   nexus warp [enable|disable]        一键开启或关闭 Cloudflare WARP AI/流媒体自动分流
   nexus socks [set <链接>|off]       设置或清除自定义 SOCKS5 落地出口 (默认全部节点)
   nexus doctor [--fix]               检查系统状态，--fix 尝试校时和重启节点
-  nexus backup [文件]                导出本地节点备份
   nexus tune [status|restore]        查看网络调优菜单、状态或恢复原值
   nexus tune bbr|mild|fast|udp       预览调优方案并确认
   nexus links                        输出当前所有节点分享链接
@@ -262,7 +246,6 @@ handle_cli_args() {
                 *) ui_err '用法  nx doctor [--fix]'; return 1 ;;
             esac
             ;;
-        backup) nx_backup "${1:-}" ;;
         tune) nx_tune "${1:-}" ;;
         links)
             show_all_links
@@ -339,12 +322,10 @@ tui_ops_menu() {
     printf '\n'
     ui_option 3 '系统诊断与修复' '先检查，再选择修复' default
     ui_option 4 '服务状态与日志'
+    ui_option 5 '网络性能调优' 'BBR · FQ · TCP · UDP'
     printf '\n'
-    ui_option 5 '导出节点备份' '保存到本机'
-    ui_option 6 '网络性能调优' 'BBR · FQ · TCP · UDP'
-    printf '\n'
-    ui_option 7 '设置 SOCKS5 出口'
-    ui_option 8 '清除 SOCKS5 出口' '' danger
+    ui_option 6 '设置 SOCKS5 出口'
+    ui_option 7 '清除 SOCKS5 出口' '' danger
     ui_menu_read 3 choice
     case "$choice" in
         1) install_base_deps && install_warp_outbound ;;
@@ -352,10 +333,9 @@ tui_ops_menu() {
         3) run_doctor false
            if nx_confirm '尝试校时并重启已部署的节点？'; then run_doctor true; fi ;;
         4) show_service_logs ;;
-        5) nx_backup ;;
-        6) nx_tune; return ;;
-        7) install_base_deps && configure_socks_outbound ;;
-        8) disable_socks_outbound ;;
+        5) nx_tune; return ;;
+        6) install_base_deps && configure_socks_outbound ;;
+        7) if nx_confirm '清除当前 SOCKS5 出口配置？'; then disable_socks_outbound; fi ;;
         0) return ;;
         *) ui_warn "无效选项" ;;
     esac
@@ -368,7 +348,7 @@ main_tui() {
         ui_header
         ui_option 1 '部署 Xray-core' 'VLESS、XHTTP、Trojan' default
         ui_option 2 '部署 sing-box' 'Hy2、TUIC、AnyTLS、SS2022'
-        ui_option 3 '进阶工具箱' '分流、诊断、备份与调优'
+        ui_option 3 '进阶工具箱' '分流、诊断、日志与调优'
         ui_option 4 '节点管理' '查看链接、删除节点与内核'
         ui_option 5 '卸载 NexusNode' '仅清理本机登记的资源' danger
         if [[ -n ${PU_PID:-} ]]; then

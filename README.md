@@ -29,7 +29,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/install.sh)
 ```
 
-首次运行会安装到 `/opt/NexusNode/managed/` 并打开面板。以后输入 `nx` 或 `nexus` 即可进入。已使用安装标识的旧版用户，重新执行上方命令一次即可接入更新检查。
+首次运行会安装到 `/opt/NexusNode/managed/` 并打开面板。以后输入 `nx` 或 `nexus` 即可进入。如果旧面板已有安装标识，但发现新版后只提示重跑命令，请先执行一次上方命令。之后就能在面板内更新。
 
 <a name="panel"></a>
 
@@ -56,15 +56,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | --- | --- |
 | 部署节点 | `1` 或 `2`，再选下方对应的协议编号 |
 | 查看服务状态与日志 | `3` → `4` |
-| 导出本地备份 | `3` → `5`，备份含密钥，请妥善保管 |
-| 网络性能调优 | `3` → `6`，查看 BBR、默认队列和出口队列 |
+| 网络性能调优 | `3` → `5`，查看 BBR、默认队列和出口队列 |
 | 查看节点链接或删除指定节点 | `4` 查看，进入后按 `d` 删除 |
-| [面板更新](assets/terminal-update.png) | `U` 查看版本、重新检查或切换自动更新 |
+| [面板更新](assets/terminal-update.png) | `U` 查看版本、立即更新或切换自动更新 |
 | 退出或返回上一级 | `0` |
 
-**面板更新** · 打开面板时后台检查稳定版，结果缓存 6 小时。按 `U` 或 `u` → `1` 可立即复查。签名版首次打开时可选择自动更新，回车默认仅提醒。更新只替换管理脚本，保留节点配置和运行中的服务。
+**面板更新** · 每次按 `U` 或 `u` 进入更新页都会立即检查稳定版，页内按 `1` 可再次检查。发现新版后按 **`2` 立即更新**，完成后自动打开新版面板。按 `3` 可开启或关闭自动更新，默认仅提醒。
 
-截图中的版本号仅作演示。未内置公钥的版本只提供更新提示，详见[发布配置](docs/panel-release.md)。
+主面板会在上次成功检查满 6 小时后，于下次打开时后台检查。进入更新页或手动复查成功后，6 小时从这次检查重新计算。更新只替换管理脚本，保留节点配置，不重启运行中的服务。
+
+截图中的版本号仅作演示。默认版核对官方源码的 SHA-256，签名版还会验证发布签名。详见[发布配置](docs/panel-release.md)。
 
 <a name="cores"></a>
 
@@ -81,7 +82,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | `5` | VLESS · gRPC + TLS `grpc-tls` | Shadowsocks-2022 `ss2022` |
 | `6` | Trojan · TCP 或 gRPC + TLS `trojan` | SOCKS5 / HTTP `mixed` |
 
-Xray-core 的 `3` 至 `6` 需要自有域名。sing-box 的 `6` 在同一端口提供 SOCKS5 和 HTTP 服务。要为已有节点设置 **SOCKS5 出口**，请用工具箱的 `3` → `7`。
+Xray-core 的 `3` 至 `6` 需要自有域名。sing-box 的 `6` 在同一端口提供 SOCKS5 和 HTTP 服务。已有节点的 **SOCKS5 出口** 可在 `3` → `6` 设置，在 `3` → `7` 确认后清除。
 
 <details>
 <summary>☁️ 自有域名与 Cloudflare 回源证书</summary>
@@ -111,11 +112,10 @@ Xray-core 会先检查该域名已有的证书。没有可复用的证书时，�
 | 管理 SOCKS5 出口 | `nx socks` / `nx socks off` | 交互输入出口信息，或清除配置 |
 | 检查系统 | `nx doctor` | 查看系统时间、服务和网络参数 |
 | 尝试修复 | `nx doctor --fix` | 尝试校时并重启已部署的节点服务 |
-| 本地备份 | `nx backup [文件]` | 默认保存在 `/root`，已有文件不会被覆盖 |
 | 网络调优 | `nx tune` | `nx tune status` 只查看，`nx tune restore` 可恢复 |
 
 <details>
-<summary>⚡ 网络性能调优 · 工具箱 3 → 6</summary>
+<summary>⚡ 网络性能调优 · 工具箱 3 → 5</summary>
 
 打开页面不会改变网络。先看当前拥塞控制和出口队列，选择方案后核对变更，按回车取消。应用需要 `sysctl` 和 `flock`。显示出口队列还需要 `ip` 和 `tc`。
 
