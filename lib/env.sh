@@ -175,24 +175,39 @@ create_service() {
 }
 
 # Idempotently reconcile legacy installs without restarting running proxy services:
-# 1) Tighten owned config/key file permissions to 600
+# 1) Sync owner ($NEXUS_USER) and tighten owned config/key permissions to 600
 # 2) Backfill _restore-hops hook into owned legacy nexus-singbox unit files
-# 3) Migrate legacy acme.sh Le_ReloadCmd callbacks to _reload-certs
+# 3) Migrate legacy acme.sh Le_ReloadCmd callbacks to _reload-certs (including renewed certs)
 nx_reconcile_legacy() {
     nx_load_id || return 0
-    local f
+    local f cur_owner cur_mode user_ready=0
+
+    # Root-only config file
+    f="$NEXUS_DIR/socks_outbound.conf"
+    if [[ -f $f && ! -L $f ]] && nx_owned "$f"; then
+        if [[ $(stat -c %a "$f" 2>/dev/null || true) != 600 ]]; then
+            chmod 600 "$f" 2>/dev/null || true
+        fi
+    fi
+
+    # Service-readable configs and private keys: always chown BEFORE chmod 600
     for f in \
         "$NEXUS_DIR/xray/config.json" \
         "$NEXUS_DIR/sing-box/config.json" \
-        "$NEXUS_DIR/socks_outbound.conf" \
         "$NEXUS_DIR/warp/wireproxy.conf" \
         "$NEXUS_DIR/warp/wgcf-account.toml" \
         "$NEXUS_DIR/warp/wgcf-profile.conf" \
         "$NEXUS_DIR"/xray/certs/*/key.pem \
         "$NEXUS_DIR"/sing-box/certs/*/key.pem; do
         if [[ -f $f && ! -L $f ]] && nx_owned "$f"; then
-            if [[ $(stat -c %a "$f" 2>/dev/null || true) != 600 ]]; then
-                chmod 600 "$f" 2>/dev/null || true
+            cur_owner=$(stat -c %U "$f" 2>/dev/null || true)
+            cur_mode=$(stat -c %a "$f" 2>/dev/null || true)
+            if [[ "$cur_owner" != "$NEXUS_USER" || "$cur_mode" != 600 ]]; then
+                if (( ! user_ready )); then
+                    ensure_nexus_user
+                    user_ready=1
+                fi
+                chown "$NEXUS_USER" "$f" 2>/dev/null && chmod 600 "$f" 2>/dev/null || true
             fi
         fi
     done
@@ -214,7 +229,11 @@ nx_reconcile_legacy() {
         for cert_sub in "$NEXUS_DIR"/xray/certs/*; do
             [[ -d $cert_sub && ! -L $cert_sub ]] || continue
             domain=${cert_sub##*/}
-            if [[ -f "$cert_sub/cert.pem" && -f "$cert_sub/key.pem" ]] && nx_owned "$cert_sub/cert.pem"; then
+            # Check receipt existence (not only pre-renewal digest) so certs already renewed
+            # by legacy acme.sh callbacks still migrate cleanly.
+            if [[ -f "$cert_sub/cert.pem" && ! -L "$cert_sub/cert.pem" ]] &&
+               [[ -f "$cert_sub/key.pem" && ! -L "$cert_sub/key.pem" ]] &&
+               [[ -e $(nx_receipt "$cert_sub/cert.pem") ]]; then
                 nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
             fi
         done

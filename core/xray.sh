@@ -103,7 +103,7 @@ upgrade_xray_binary() {
     done
 
     if (( swapped )) && (( was_active )); then
-        if ! service_ctl start nexus-xray >/dev/null 2>&1; then
+        if ! service_ctl start nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
             swapped=0
         fi
     fi
@@ -178,7 +178,7 @@ upgrade_xray_geodata() {
     done
 
     if (( swapped )) && (( was_active )); then
-        if ! service_ctl restart nexus-xray >/dev/null 2>&1; then
+        if ! service_ctl restart nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
             swapped=0
         fi
     fi
@@ -225,27 +225,28 @@ upsert_xray_inbound() {
     local inbound_json="$1"
     local port="$2"
     local cfg="${NEXUS_DIR}/xray/config.json"
-    local routing_json tmp
+    local routing_json tmp_dir tmp
     routing_json=$(build_xray_routing_json)
-    tmp=$(umask 077 && mktemp "${cfg}.XXXXXX") || return 1
+    tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
+    tmp="${tmp_dir}/config.json"
 
     local merged=0
     if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
         if echo "$routing_json" | jq -e '.routing' >/dev/null 2>&1; then
-            jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+            (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 '.inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds | .routing = $r.routing' \
-                "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
+                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && merged=1
         else
-            jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+            (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 'del(.routing) | .inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds' \
-                "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
+                "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && merged=1
         fi
     fi
 
     if (( ! merged )); then
         local outbounds_block
         outbounds_block=$(build_xray_outbounds)
-        cat > "$tmp" <<EOF
+        (umask 077; cat > "$tmp" <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -254,17 +255,22 @@ upsert_xray_inbound() {
 ${outbounds_block}
 }
 EOF
+        )
     fi
 
-    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp" || { rm -rf -- "$tmp_dir"; return 1; }
     if ! "${NEXUS_BIN}/xray" run -test -c "$tmp" >/dev/null 2>&1; then
         ui_err "Xray 配置文件校验失败："
         "${NEXUS_BIN}/xray" run -test -c "$tmp" || true
-        rm -f "$tmp"
+        rm -rf -- "$tmp_dir"
         return 1
     fi
     ensure_nexus_user
-    chown "$NEXUS_USER" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+    if ! chown "$NEXUS_USER" "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$cfg"; then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
 }
 
 deploy_xray_service() {

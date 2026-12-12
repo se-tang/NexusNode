@@ -110,7 +110,7 @@ upgrade_singbox_binary() {
         swapped=0
     fi
     if (( swapped )) && (( was_active )); then
-        if ! service_ctl start nexus-singbox >/dev/null 2>&1; then
+        if ! service_ctl start nexus-singbox >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-singbox || ! nx_check_service nexus-singbox 2>/dev/null; then
             swapped=0
         fi
     fi
@@ -142,21 +142,22 @@ upsert_singbox_inbound() {
     local inbound_json="$1"
     local port="$2"
     local cfg="${NEXUS_DIR}/sing-box/config.json"
-    local routing_json tmp
+    local routing_json tmp_dir tmp
     routing_json=$(build_singbox_routing_json)
-    tmp=$(umask 077 && mktemp "${cfg}.XXXXXX") || return 1
+    tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
+    tmp="${tmp_dir}/config.json"
 
     local merged=0
     if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
-        jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+        (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
             '.inbounds = ((.inbounds // []) | map(select(.listen_port != $p))) + [$inb] | .outbounds = $r.outbounds | .route = $r.route' \
-            "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
+            "$cfg" > "$tmp" 2>/dev/null) && [[ -s "$tmp" ]] && merged=1
     fi
 
     if (( ! merged )); then
         local routing_block
         routing_block=$(build_singbox_routing)
-        cat > "$tmp" <<EOF
+        (umask 077; cat > "$tmp" <<EOF
 {
   "log": { "level": "warn", "timestamp": true },
   "inbounds": [
@@ -165,17 +166,22 @@ upsert_singbox_inbound() {
 ${routing_block}
 }
 EOF
+        )
     fi
 
-    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp" || { rm -rf -- "$tmp_dir"; return 1; }
     if ! "${NEXUS_BIN}/sing-box" check -c "$tmp" >/dev/null 2>&1; then
         ui_err "sing-box 配置文件校验失败："
         "${NEXUS_BIN}/sing-box" check -c "$tmp" || true
-        rm -f "$tmp"
+        rm -rf -- "$tmp_dir"
         return 1
     fi
     ensure_nexus_user
-    chown "$NEXUS_USER" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+    if ! chown "$NEXUS_USER" "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$cfg"; then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
 }
 
 deploy_singbox_service() {

@@ -929,16 +929,21 @@ nx_migrate_acme_reloadcmd() {
         else
             decoded="$raw"
         fi
-        if [[ "$decoded" == *nexus-xray* && "$decoded" != *_reload-certs* ]]; then
-            local mode
-            mode=$(stat -c %a "$conf" 2>/dev/null || echo 600)
-            tmp=$(mktemp "${conf}.XXXXXX") || return 1
-            awk -v repl="Le_ReloadCmd='${enc}'" '
-                BEGIN { done = 0 }
-                /^Le_ReloadCmd=/ && !done { print repl; done = 1; next }
-                { print }
-            ' "$conf" > "$tmp" && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
-        fi
+        case "$decoded" in
+            'systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true'|\
+            'systemctl restart nexus-xray 2>/dev/null || true; systemctl restart nexus-singbox 2>/dev/null || true'|\
+            'systemctl restart nexus-xray 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true'|\
+            'systemctl restart nexus-xray nexus-singbox 2>/dev/null || true')
+                local mode
+                mode=$(stat -c %a "$conf" 2>/dev/null || echo 600)
+                tmp=$(mktemp "${conf}.XXXXXX") || return 1
+                awk -v repl="Le_ReloadCmd='${enc}'" '
+                    BEGIN { done = 0 }
+                    /^Le_ReloadCmd=/ && !done { print repl; done = 1; next }
+                    { print }
+                ' "$conf" > "$tmp" && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+                ;;
+        esac
     done
 }
 

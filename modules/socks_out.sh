@@ -221,40 +221,54 @@ apply_all_routing() {
 
     local xray_cfg="${NEXUS_DIR}/xray/config.json"
     if [[ -f "$xray_cfg" ]] && nx_owned "$xray_cfg"; then
-        local patch tmp_x="${xray_cfg}.tmp"
+        local patch tmp_dir tmp_x
         patch=$(build_xray_routing_json)
+        tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
+        tmp_x="${tmp_dir}/config.json"
         if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
-            jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$xray_cfg" > "$tmp_x" 2>/dev/null
+            (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$xray_cfg" > "$tmp_x" 2>/dev/null)
         else
-            jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null
+            (umask 077; jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null)
         fi
         if [[ -s "$tmp_x" ]] && "${NEXUS_BIN}/xray" run -test -c "$tmp_x" >/dev/null 2>&1; then
             ensure_nexus_user
             chown "${NEXUS_USER}" "$tmp_x" 2>/dev/null || true
             chmod 600 "$tmp_x"
-            mv "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg" || return 1
-            service_ctl restart nexus-xray
-            ui_ok "已同步更新 Xray 节点出口路由"
+            if mv -f "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg"; then
+                rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
+                service_ctl restart nexus-xray
+                ui_ok "已同步更新 Xray 节点出口路由"
+            else
+                rm -rf -- "$tmp_dir"
+                return 1
+            fi
         else
-            rm -f "$tmp_x"
+            rm -rf -- "$tmp_dir"
             ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
         fi
     fi
 
     local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
     if [[ -f "$sb_cfg" ]] && nx_owned "$sb_cfg"; then
-        local patch tmp_s="${sb_cfg}.tmp"
+        local patch tmp_dir tmp_s
         patch=$(build_singbox_routing_json)
-        jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null
+        tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
+        tmp_s="${tmp_dir}/config.json"
+        (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null)
         if [[ -s "$tmp_s" ]] && "${NEXUS_BIN}/sing-box" check -c "$tmp_s" >/dev/null 2>&1; then
             ensure_nexus_user
             chown "${NEXUS_USER}" "$tmp_s" 2>/dev/null || true
             chmod 600 "$tmp_s"
-            mv "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg" || return 1
-            service_ctl restart nexus-singbox
-            ui_ok "已同步更新 sing-box 节点出口路由"
+            if mv -f "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg"; then
+                rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
+                service_ctl restart nexus-singbox
+                ui_ok "已同步更新 sing-box 节点出口路由"
+            else
+                rm -rf -- "$tmp_dir"
+                return 1
+            fi
         else
-            rm -f "$tmp_s"
+            rm -rf -- "$tmp_dir"
             ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
         fi
     fi
