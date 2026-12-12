@@ -80,7 +80,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 <details>
 <summary>⚡ BBR、TCP 和 UDP 怎么选？</summary>
 
-- **BBR + FQ** 调整拥塞控制和默认队列，保留当前网卡队列。
+- **BBR + FQ** 调整拥塞控制和默认队列，保留当前网卡队列。 默认队列不可调时，面板跳过 FQ，仍可单独开启 BBR。
 - **TCP** 可选温和或高吞吐，按内存调整收发缓冲上限。高吞吐档需要更多内存。
 - **UDP / QUIC** 单独调整套接字缓冲上限。内存不超过 128 MB 时跳过缓冲调优。
 

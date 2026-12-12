@@ -5,9 +5,16 @@ nx_tune_keys=(net.ipv4.tcp_congestion_control net.core.default_qdisc
     net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.rmem_max net.core.wmem_max)
 nx_tune_labels=('拥塞控制' '默认队列' 'TCP 接收' 'TCP 发送' '收包上限' '发包上限')
 
+nx_tune_proc_path() { printf '/proc/sys/%s' "${1//./\/}"; }
+nx_tune_writable() { [[ -w $(nx_tune_proc_path "$1") ]]; }
+
 nx_tune_get() {
-    local value
-    value=$(sysctl -n "$1" 2>/dev/null) && [[ -n $value ]] || return 1
+    local value path
+    if ! value=$(sysctl -n "$1" 2>/dev/null) || [[ -z $value ]]; then
+        # Some minimal sysctl implementations cannot query every available key.
+        path=$(nx_tune_proc_path "$1") || return 1
+        [[ -r $path ]] && read -r value < "$path" && [[ -n $value ]] || return 1
+    fi
     awk '{$1=$1; print}' <<< "$value"
 }
 
@@ -32,19 +39,44 @@ nx_tune_egress() {
     printf '%s  %s' "${queues:-未知}" "$dev"
 }
 
+# A guest may expose TCP controls but hide some or all net.core controls.
+nx_tune_read() {
+    local value
+    value=$(nx_tune_get "${nx_tune_keys[$1]}") && nx_tune_valid "$1" "$value" || return 1
+    printf '%s' "$value"
+}
+
+nx_tune_adjustable() {
+    nx_tune_read "$1" >/dev/null && nx_tune_writable "${nx_tune_keys[$1]}"
+}
+
+nx_tune_limits() {
+    local rx=$1 tx=$2
+    if [[ -z $rx && -z $tx ]]; then printf '不可用'; return; fi
+    if [[ -n $rx ]]; then rx=$(nx_tune_mib "${rx##* }"); fi
+    if [[ -n $tx ]]; then tx=$(nx_tune_mib "${tx##* }"); fi
+    printf '%s / %s MiB' "${rx:-—}" "${tx:-—}"
+}
+
 nx_tune_status() {
-    local cc queue rx tx alg mem
-    cc=$(nx_tune_get net.ipv4.tcp_congestion_control) || cc=未知
-    queue=$(nx_tune_get net.core.default_qdisc) || queue=未知
-    alg=$(nx_tune_get net.ipv4.tcp_available_congestion_control) || alg=未知
-    rx=$(nx_tune_get net.ipv4.tcp_rmem) || rx='?'
-    tx=$(nx_tune_get net.ipv4.tcp_wmem) || tx='?'
+    local cc queue rx tx alg mem rmax wmax queue_ok=0 udp_ok=0
+    cc=$(nx_tune_read 0) || cc=不可用
+    if queue=$(nx_tune_read 1); then
+        if nx_tune_writable net.core.default_qdisc; then queue_ok=1; else queue+='（只读）'; fi
+    else queue=不可用; fi
+    alg=$(nx_tune_get net.ipv4.tcp_available_congestion_control) || alg=不可用
+    rx=$(nx_tune_read 2) || rx=''
+    tx=$(nx_tune_read 3) || tx=''
+    rmax=$(nx_tune_read 4) || rmax=''
+    wmax=$(nx_tune_read 5) || wmax=''
+    if [[ -n $rmax && -n $wmax ]] && nx_tune_writable net.core.rmem_max && nx_tune_writable net.core.wmem_max; then udp_ok=1; fi
     mem=$(nx_tune_memory) || mem='?'
     printf '  %s拥塞控制%s    %s    %s%s MiB 内存%s\n' "$C_GRAY" "$C_RESET" "$cc" "$C_GRAY" "$mem" "$C_RESET"
     printf '  %s默认队列%s    %s\n  %s出口队列%s    %s\n' "$C_GRAY" "$C_RESET" "$queue" "$C_GRAY" "$C_RESET" "$(nx_tune_egress || echo 未知)"
     printf '  %s可用算法%s    %s\n' "$C_GRAY" "$C_RESET" "$alg"
-    printf '  %sTCP 上限%s    %s / %s MiB\n' "$C_GRAY" "$C_RESET" "$(nx_tune_mib "${rx##* }")" "$(nx_tune_mib "${tx##* }")"
-    printf '  %s收发上限%s    %s / %s MiB\n' "$C_GRAY" "$C_RESET" "$(nx_tune_mib "$(nx_tune_get net.core.rmem_max)")" "$(nx_tune_mib "$(nx_tune_get net.core.wmem_max)")"
+    printf '  %sTCP 上限%s    %s\n' "$C_GRAY" "$C_RESET" "$(nx_tune_limits "$rx" "$tx")"
+    printf '  %s收发上限%s    %s\n' "$C_GRAY" "$C_RESET" "$(nx_tune_limits "$rmax" "$wmax")"
+    if [[ ${1:-} == menu ]]; then nx_tune_options "$queue_ok" "$udp_ok"; fi
 }
 
 nx_tune_mib() {
@@ -117,16 +149,29 @@ nx_tune_change() (
     exec 8< "$NX_STATE" || exit 1
     flock -n 8 || { ui_err '无法锁定调优操作，请检查 flock 或稍后重试'; exit 1; }
     nx_tune_load || exit 1
+    local skip_queue=0
     case $mode in
         restore|cleanup) selected=("${!applied[@]}") ;;
-        bbr|fq_codel|fq_pie) selected=(0 1) ;;
-        mild|fast) selected=(0 1 2 3) ;;
-        udp) selected=(4 5) ;;
+        bbr|mild|fast|fq_codel|fq_pie)
+            selected=(0)
+            if nx_tune_adjustable 1; then selected+=(1)
+            elif [[ $mode == fq_codel || $mode == fq_pie ]]; then
+                ui_warn '默认队列不可调，已保留现有设置'; exit 1
+            else
+                skip_queue=1
+                ui_info '默认队列不可调，已跳过 FQ'
+            fi
+            if [[ $mode == mild || $mode == fast ]]; then selected+=(2 3); fi ;;
+        udp)
+            if ! nx_tune_adjustable 4 || ! nx_tune_adjustable 5; then
+                ui_warn '收发上限不可调，已取消 UDP / QUIC 调优'; exit 1
+            fi
+            selected=(4 5) ;;
         *) ui_err '未知调优方案'; exit 1 ;;
     esac
     if [[ $mode == mild || $mode == fast || $mode == udp ]]; then
         mem=$(nx_tune_memory) || { ui_warn '无法读取内存，已取消'; exit 1; }
-        if (( mem <= 128 )); then ui_warn '小内存环境建议只开启 BBR + FQ'; exit 1; fi
+        if (( mem <= 128 )); then ui_warn '小内存环境已跳过缓冲调优'; exit 1; fi
         if (( mem < 384 )); then cap=4
         elif (( mem < 768 )); then cap=8
         elif (( mem < 1536 )); then cap=16
@@ -137,14 +182,15 @@ nx_tune_change() (
     # Do not persist stale values for a different profile after external changes.
     if [[ $mode != cleanup && $mode != restore ]]; then
         for i in "${!applied[@]}"; do
-            if [[ $(nx_tune_get "${nx_tune_keys[i]}") != "${applied[i]}" ]]; then
+            value=$(nx_tune_read "$i") || { ui_warn "${nx_tune_labels[i]} 暂不可读，已保留原调优记录"; exit 1; }
+            if [[ $value != "${applied[i]}" ]]; then
                 ui_warn "${nx_tune_labels[i]} 已被修改，请先恢复调优配置"; exit 1
             fi
         done
     fi
     for i in "${selected[@]}"; do
         key=${nx_tune_keys[i]}
-        value=$(nx_tune_get "$key") && nx_tune_valid "$i" "$value" || { ui_err "无法读取 $key"; exit 1; }
+        value=$(nx_tune_read "$i") || { ui_err "${nx_tune_labels[i]} 暂不可读，已取消操作"; exit 1; }
         before[i]=$value
         if [[ -n ${applied[i]:-} && $value != "${applied[i]}" ]]; then
             ui_warn "保留外部变更  ${nx_tune_labels[i]}"
@@ -165,6 +211,7 @@ nx_tune_change() (
             esac
         fi
         [[ ${wanted[i]} != "${before[i]}" ]] || continue
+        nx_tune_writable "$key" || { ui_warn "${nx_tune_labels[i]} 不可写，已取消操作"; exit 1; }
         if [[ $mode != cleanup ]]; then nx_tune_preview "$i" "${before[i]}" "${wanted[i]}"; fi
     done
     if [[ $mode == cleanup || $mode == restore ]]; then
@@ -172,7 +219,11 @@ nx_tune_change() (
     else
         local pending=0
         for i in "${!wanted[@]}"; do if [[ ${wanted[i]} != "${before[i]}" ]]; then pending=1; fi; done
-        if (( ! pending )); then ui_info '当前参数已满足要求'; exit 0; fi
+        if (( ! pending )); then
+            if (( skip_queue )); then ui_info 'BBR 已开启，无需修改'
+            else ui_info '当前参数已满足要求'; fi
+            exit 0
+        fi
     fi
     if [[ $mode != cleanup ]]; then
         ui_rule
@@ -229,14 +280,25 @@ nx_tune_cleanup() {
 
 nx_tune_menu() {
     ui_title '网络性能调优'
-    nx_tune_status
+    nx_tune_status menu
+}
+
+nx_tune_options() {
+    local queue_ok=$1 udp_ok=$2
     ui_rule
     printf '\n'
-    ui_option 1 'BBR + FQ' '仅调整拥塞控制与默认队列' default
-    ui_option 2 '温和调优' 'BBR + FQ · 按内存调节 TCP'
+    if (( queue_ok )); then
+        ui_option 1 'BBR + FQ' '仅调整拥塞控制与默认队列' default
+        ui_option 2 '温和调优' 'BBR + FQ · 按内存调节 TCP'
+    else
+        ui_option 1 'BBR' '保留当前队列' default
+        ui_option 2 '温和调优' 'BBR · 按内存调节 TCP'
+    fi
     ui_option 3 '高吞吐调优' '提高 TCP 上限 · 慎用'
-    ui_option 4 'UDP / QUIC 调优' 'Hy2 · TUIC'
-    ui_option 5 '切换 BBR 队列' 'FQ_CODEL · FQ_PIE'
+    if (( udp_ok )); then ui_option 4 'UDP / QUIC 调优' 'Hy2 · TUIC'
+    else printf '  %s[4]  UDP / QUIC 调优 · 不可用%s\n' "$C_GRAY" "$C_RESET"; fi
+    if (( queue_ok )); then ui_option 5 '切换 BBR 队列' 'FQ_CODEL · FQ_PIE'
+    else printf '  %s[5]  切换 BBR 队列 · 不可用%s\n' "$C_GRAY" "$C_RESET"; fi
     printf '\n'
     ui_option 6 '恢复调优前配置' '保留外部改动' danger
 }
@@ -254,7 +316,10 @@ nx_tune() {
         ui_menu_read 0 choice
         case $choice in
             1) mode=bbr ;; 2) mode=mild ;; 3) mode=fast ;; 4) mode=udp ;;
-            5) ui_title '切换 BBR 队列'
+            5) if ! nx_tune_adjustable 1; then
+                   ui_warn '当前环境无法切换默认队列'; ui_pause; continue
+               fi
+               ui_title '切换 BBR 队列'
                ui_option 1 'BBR + FQ_CODEL'; ui_option 2 'BBR + FQ_PIE'
                ui_menu_read 0 choice
                case $choice in 1) mode=fq_codel ;; 2) mode=fq_pie ;; *) continue ;; esac ;;
