@@ -102,7 +102,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | SOCKS5 出口 | `nx socks` / `nx socks off` |
 | 系统诊断 | `nx doctor` / `nx doctor --fix` |
 | 网络调优 | `nx tune` |
-| 更新内核 | `nx upgrade` |
+| 更新内核 | `nx upgrade` / `nx upgrade geo` |
 
 运行 `nx --help` 查看完整参数。
 

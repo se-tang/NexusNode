@@ -95,19 +95,32 @@ upgrade_singbox_binary() {
     ui_service_active nexus-singbox && was_active=1
     cp -a "${NEXUS_BIN}/sing-box" "${work}/old/sing-box" || { rm -rf -- "$work"; return 1; }
 
+    # Stop the running service BEFORE replacing the binary on disk so /proc/<pid>/exe
+    # never becomes "(deleted)" and breaks ownership checks on restart or rollback.
+    if (( was_active )); then
+        if ! service_ctl stop nexus-singbox >/dev/null 2>&1; then
+            rm -rf -- "$work"
+            ui_err "无法停止运行中的 nexus-singbox 服务，已中止更新并保留原版本。"
+            return 1
+        fi
+    fi
+
     local swapped=1
     if ! mv -f "${work}/new/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "${NEXUS_BIN}/sing-box"; then
         swapped=0
     fi
     if (( swapped )) && (( was_active )); then
-        if ! service_ctl restart nexus-singbox >/dev/null 2>&1; then
+        if ! service_ctl start nexus-singbox >/dev/null 2>&1; then
             swapped=0
         fi
     fi
 
     if (( ! swapped )); then
+        if (( was_active )) && ui_service_active nexus-singbox; then
+            service_ctl stop nexus-singbox >/dev/null 2>&1 || true
+        fi
         mv -f "${work}/old/sing-box" "${NEXUS_BIN}/sing-box" && nx_record "${NEXUS_BIN}/sing-box" || true
-        (( was_active )) && service_ctl restart nexus-singbox >/dev/null 2>&1 || true
+        (( was_active )) && service_ctl start nexus-singbox >/dev/null 2>&1 || true
         rm -rf -- "$work"
         ui_err "sing-box 更新后启动失败，已自动回退到原版本。"
         return 1
@@ -129,24 +142,21 @@ upsert_singbox_inbound() {
     local inbound_json="$1"
     local port="$2"
     local cfg="${NEXUS_DIR}/sing-box/config.json"
-    local routing_json
+    local routing_json tmp
     routing_json=$(build_singbox_routing_json)
+    tmp=$(umask 077 && mktemp "${cfg}.XXXXXX") || return 1
 
+    local merged=0
     if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
-        local tmp="${cfg}.tmp"
         jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
             '.inbounds = ((.inbounds // []) | map(select(.listen_port != $p))) + [$inb] | .outbounds = $r.outbounds | .route = $r.route' \
-            "$cfg" > "$tmp" 2>/dev/null
-        if [[ -s "$tmp" ]]; then
-            mv "$tmp" "$cfg"
-            return 0
-        fi
-        rm -f "$tmp"
+            "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
     fi
 
-    local routing_block
-    routing_block=$(build_singbox_routing)
-    cat > "$cfg" <<EOF
+    if (( ! merged )); then
+        local routing_block
+        routing_block=$(build_singbox_routing)
+        cat > "$tmp" <<EOF
 {
   "log": { "level": "warn", "timestamp": true },
   "inbounds": [
@@ -155,6 +165,17 @@ upsert_singbox_inbound() {
 ${routing_block}
 }
 EOF
+    fi
+
+    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! "${NEXUS_BIN}/sing-box" check -c "$tmp" >/dev/null 2>&1; then
+        ui_err "sing-box 配置文件校验失败："
+        "${NEXUS_BIN}/sing-box" check -c "$tmp" || true
+        rm -f "$tmp"
+        return 1
+    fi
+    ensure_nexus_user
+    chown "$NEXUS_USER" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
 }
 
 deploy_singbox_service() {
@@ -302,16 +323,16 @@ ${obfs_block}
 }
 EOF
 )
-            local mport_query="" mport_extra=""
-            if [[ -n "$hop_range" && "$hop_range" =~ ^[0-9]+:[0-9]+$ ]]; then
-                setup_hy2_port_hopping "$port" "$hop_range"
-                local mport_str="${hop_range/:/-}"
-                mport_query="&mport=${mport_str}"
-                mport_extra=" | 跳跃: ${mport_str}"
-            fi
-
             upsert_singbox_inbound "$inbound_json" "$port" || return 1
             deploy_singbox_service "$port" "udp" || return 1
+            local mport_query="" mport_extra=""
+            if [[ -n "$hop_range" && "$hop_range" =~ ^[0-9]+:[0-9]+$ ]]; then
+                if setup_hy2_port_hopping "$port" "$hop_range"; then
+                    local mport_str="${hop_range/:/-}"
+                    mport_query="&mport=${mport_str}"
+                    mport_extra=" | 跳跃: ${mport_str}"
+                fi
+            fi
             title="sing-box Hysteria 2"
             extra="SNI: ${TLS_DOMAIN} | 混淆: ${obfs_info}${mport_extra}"
             share_link="hysteria2://${password}@${url_ip}:${port}/?sni=${TLS_DOMAIN}&insecure=1&pinSHA256=${TLS_CERT_SHA256}${obfs_query}${mport_query}#Nexus-Hy2-${pub_ip}"

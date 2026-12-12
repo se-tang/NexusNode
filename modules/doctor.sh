@@ -5,6 +5,7 @@ run_doctor() {
     ui_title '系统诊断'
     ui_info "系统时间  $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     if [[ $fix == true ]]; then
+        nx_reconcile_legacy 2>/dev/null || true
         if (systemctl restart chrony || systemctl restart systemd-timesyncd || rc-service chronyd restart) >/dev/null 2>&1; then
             ui_ok '已重启时间同步服务'
         else

@@ -904,11 +904,53 @@ nx_reload_certs() {
     done
 }
 
+# Upgrade legacy acme.sh Le_ReloadCmd entries to use _reload-certs without restarting services
+nx_migrate_acme_reloadcmd() {
+    local domain="${1:-}"
+    domain="$(validate_sni "$domain" 2>/dev/null || true)"
+    [[ -n "$domain" ]] || return 0
+    local acme_home="${ACME_HOME:-/root/.acme.sh}"
+    local reload_cmd="bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _reload-certs ${domain}"
+    local enc="__ACME_BASE64__START_$(base64_encode_oneline "$reload_cmd")__ACME_BASE64__END_"
+    local conf line raw decoded tmp
+    for conf in "${acme_home}/${domain}_ecc/${domain}.conf" "${acme_home}/${domain}/${domain}.conf"; do
+        [[ -f "$conf" && ! -L "$conf" ]] || continue
+        line=$(grep -m 1 '^Le_ReloadCmd=' "$conf" 2>/dev/null || true)
+        [[ -n "$line" ]] || continue
+        raw=${line#Le_ReloadCmd=}
+        raw=${raw#\'}
+        raw=${raw%\'}
+        raw=${raw#\"}
+        raw=${raw%\"}
+        if [[ "$raw" == __ACME_BASE64__START_*__ACME_BASE64__END_ ]]; then
+            local b64=${raw#__ACME_BASE64__START_}
+            b64=${b64%__ACME_BASE64__END_}
+            decoded=$(printf '%s' "$b64" | base64 -d 2>/dev/null || true)
+        else
+            decoded="$raw"
+        fi
+        if [[ "$decoded" == *nexus-xray* && "$decoded" != *_reload-certs* ]]; then
+            local mode
+            mode=$(stat -c %a "$conf" 2>/dev/null || echo 600)
+            tmp=$(mktemp "${conf}.XXXXXX") || return 1
+            awk -v repl="Le_ReloadCmd='${enc}'" '
+                BEGIN { done = 0 }
+                /^Le_ReloadCmd=/ && !done { print repl; done = 1; next }
+                { print }
+            ' "$conf" > "$tmp" && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+        fi
+    done
+}
+
 issue_acme_cert() {
     local cert_dir="$1"
     local domain="$2"
 
     if [[ -s "${cert_dir}/cert.pem" && -s "${cert_dir}/key.pem" ]]; then
+        nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+        if nx_owned "${cert_dir}/key.pem"; then
+            chmod 600 "${cert_dir}/key.pem" 2>/dev/null || true
+        fi
         ui_ok "检测到 ${domain} 已有 Let's Encrypt 正式证书，直接复用。"
         return 0
     fi
@@ -986,6 +1028,10 @@ prompt_cert_for_domain() {
     local domain_cert_dir="${cert_dir}/${domain}"
 
     if [[ -s "${domain_cert_dir}/cert.pem" && -s "${domain_cert_dir}/key.pem" ]]; then
+        nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+        if nx_owned "${domain_cert_dir}/key.pem"; then
+            chmod 600 "${domain_cert_dir}/key.pem" 2>/dev/null || true
+        fi
         ui_ok "检测到 ${domain} 已有正式证书，直接复用。"
         TLS_CERT_FILE="${domain_cert_dir}/cert.pem"
         TLS_KEY_FILE="${domain_cert_dir}/key.pem"
@@ -1107,7 +1153,7 @@ setup_hy2_port_hopping() {
         backend=iptables
     else
         ui_warn "未检测到 nftables/iptables，跳过 UDP 端口跳跃规则。"
-        return 0
+        return 1
     fi
     open_firewall_port "${hop_start}:${hop_end}" "udp"
     if nx_apply_hop_rule "$listen_port" "$backend" "$hop_start" "$hop_end" >> "$NEXUS_LOG" 2>&1; then
@@ -1115,5 +1161,6 @@ setup_hy2_port_hopping() {
         printf '%s %s %s\n' "$backend" "$hop_start" "$hop_end" > "$record" && nx_record "$record"
     else
         ui_warn '端口跳跃规则下发失败，主端口仍可正常使用。'
+        return 1
     fi
 }

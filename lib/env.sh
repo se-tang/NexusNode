@@ -89,15 +89,11 @@ open_firewall_port() {
     fi
 }
 
-# Create Hardened Service (systemd or OpenRC)
-create_service() {
+# Render and record a managed service definition (systemd or OpenRC)
+nx_write_service_unit() {
     local svc_name="$1"
     local exec_cmd="$2"
     local desc="$3"
-
-    nx_guard_service "$svc_name" new || return 1
-    [[ $exec_cmd == "$(nx_service_cmd "$svc_name")" ]] || return 1
-    ensure_nexus_user
     local unit
 
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
@@ -128,7 +124,6 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
         nx_record "$unit" || return 1
-        run_step "注册并启动 ${svc_name} 沙盒守护进程" "systemctl daemon-reload && systemctl enable ${svc_name} && systemctl restart ${svc_name} && sleep 1 && systemctl is-active --quiet ${svc_name}"
     else
         local log_dir="$NX_STATE/log" log="$NX_STATE/log/$svc_name.log"
         nx_available "$log" inode && touch "$log" && nx_record "$log" inode || return 1
@@ -154,11 +149,75 @@ ${pre_hook}depend() {
 }
 EOF
         chmod +x "$unit" && nx_record "$unit" || return 1
+    fi
+}
+
+# Create Hardened Service (systemd or OpenRC)
+create_service() {
+    local svc_name="$1"
+    local exec_cmd="$2"
+    local desc="$3"
+
+    nx_guard_service "$svc_name" new || return 1
+    [[ $exec_cmd == "$(nx_service_cmd "$svc_name")" ]] || return 1
+    ensure_nexus_user
+    nx_write_service_unit "$svc_name" "$exec_cmd" "$desc" || return 1
+
+    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+        run_step "注册并启动 ${svc_name} 沙盒守护进程" "systemctl daemon-reload && systemctl enable ${svc_name} && systemctl restart ${svc_name} && sleep 1 && systemctl is-active --quiet ${svc_name}"
+    else
         if [[ -d $NX_RUN/openrc ]]; then
             run_step "注册并启动 ${svc_name} (OpenRC) 服务" "rc-update add ${svc_name} default 2>/dev/null || true; rc-service ${svc_name} restart && sleep 1 && rc-service ${svc_name} status"
         else
             nx_background restart "$svc_name"
         fi
+    fi
+}
+
+# Idempotently reconcile legacy installs without restarting running proxy services:
+# 1) Tighten owned config/key file permissions to 600
+# 2) Backfill _restore-hops hook into owned legacy nexus-singbox unit files
+# 3) Migrate legacy acme.sh Le_ReloadCmd callbacks to _reload-certs
+nx_reconcile_legacy() {
+    nx_load_id || return 0
+    local f
+    for f in \
+        "$NEXUS_DIR/xray/config.json" \
+        "$NEXUS_DIR/sing-box/config.json" \
+        "$NEXUS_DIR/socks_outbound.conf" \
+        "$NEXUS_DIR/warp/wireproxy.conf" \
+        "$NEXUS_DIR/warp/wgcf-account.toml" \
+        "$NEXUS_DIR/warp/wgcf-profile.conf" \
+        "$NEXUS_DIR"/xray/certs/*/key.pem \
+        "$NEXUS_DIR"/sing-box/certs/*/key.pem; do
+        if [[ -f $f && ! -L $f ]] && nx_owned "$f"; then
+            if [[ $(stat -c %a "$f" 2>/dev/null || true) != 600 ]]; then
+                chmod 600 "$f" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    local unit="$NX_SYSTEMD/nexus-singbox.service"
+    [[ "$INIT_SYSTEM" != "systemd" ]] && unit="$NX_OPENRC/nexus-singbox"
+    if [[ -f $unit && ! -L $unit ]] && ! grep -q '_restore-hops' "$unit" 2>/dev/null; then
+        if nx_check_service nexus-singbox 2>/dev/null; then
+            local sb_cmd
+            sb_cmd=$(nx_service_cmd nexus-singbox) &&
+                nx_write_service_unit "nexus-singbox" "$sb_cmd" "NexusNode sing-box Service" 2>/dev/null && {
+                    [[ "$INIT_SYSTEM" == "systemd" ]] && systemctl daemon-reload 2>/dev/null || true
+                } || true
+        fi
+    fi
+
+    if declare -F nx_migrate_acme_reloadcmd >/dev/null 2>&1; then
+        local cert_sub domain
+        for cert_sub in "$NEXUS_DIR"/xray/certs/*; do
+            [[ -d $cert_sub && ! -L $cert_sub ]] || continue
+            domain=${cert_sub##*/}
+            if [[ -f "$cert_sub/cert.pem" && -f "$cert_sub/key.pem" ]] && nx_owned "$cert_sub/cert.pem"; then
+                nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+            fi
+        done
     fi
 }
 

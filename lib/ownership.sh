@@ -244,7 +244,10 @@ nx_background() {
         pid=$!
         echo "$pid" > "$pidfile"
         sleep 1
-        nx_pid_matches "$pid" "$svc"
+        if ! nx_pid_matches "$pid" "$svc"; then
+            kill -0 "$pid" 2>/dev/null || rm -f "$pidfile"
+            return 1
+        fi
     fi
 }
 

@@ -84,8 +84,93 @@ upgrade_xray_binary() {
         fi
     done
 
+    # Stop the running service BEFORE replacing the binary on disk so /proc/<pid>/exe
+    # never becomes "(deleted)" and breaks ownership checks on restart or rollback.
+    if (( was_active )); then
+        if ! service_ctl stop nexus-xray >/dev/null 2>&1; then
+            rm -rf -- "$work"
+            ui_err "无法停止运行中的 nexus-xray 服务，已中止更新并保留原版本。"
+            return 1
+        fi
+    fi
+
     local swapped=1
     for file in xray geoip.dat geosite.dat; do
+        if ! mv -f "${work}/new/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+            swapped=0
+            break
+        fi
+    done
+
+    if (( swapped )) && (( was_active )); then
+        if ! service_ctl start nexus-xray >/dev/null 2>&1; then
+            swapped=0
+        fi
+    fi
+
+    if (( ! swapped )); then
+        if (( was_active )) && ui_service_active nexus-xray; then
+            service_ctl stop nexus-xray >/dev/null 2>&1 || true
+        fi
+        for file in xray geoip.dat geosite.dat; do
+            if [[ -f "${work}/old/${file}" ]]; then
+                mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
+            fi
+        done
+        (( was_active )) && service_ctl start nexus-xray >/dev/null 2>&1 || true
+        rm -rf -- "$work"
+        ui_err "Xray-core 更新后启动失败，已自动回退到原版本。"
+        return 1
+    fi
+
+    rm -rf -- "$work"
+    ui_ok "Xray-core 已更新: v${cur_ver:-未知} -> v${new_ver}"
+}
+
+upgrade_xray_geodata() {
+    if [[ ! -x "${NEXUS_BIN}/xray" ]]; then
+        ui_info "未安装 Xray-core，已跳过 Geo 数据更新。"
+        return 0
+    fi
+    local file cfg="${NEXUS_DIR}/xray/config.json"
+    for file in "$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}; do nx_available "$file" || return 1; done
+    if [[ -e "$NX_SYSTEMD/nexus-xray.service" || -e "$NX_OPENRC/nexus-xray" ]]; then
+        nx_guard_service nexus-xray || return 1
+    fi
+
+    local work was_active=0
+    work=$(mktemp -d "$NX_STATE/geodata.XXXXXX") || return 1
+    mkdir -p "$work/new" "$work/old" || { rm -rf -- "$work"; return 1; }
+
+    if ! run_step "下载最新 GeoIP 与 GeoSite 规则库" "
+        curl -fsSL https://github.com/v2fly/geoip/releases/latest/download/geoip.dat -o ${work}/new/geoip.dat &&
+        curl -fsSL https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat -o ${work}/new/geosite.dat
+    "; then
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    if [[ ! -s "${work}/new/geoip.dat" || ! -s "${work}/new/geosite.dat" ]]; then
+        rm -rf -- "$work"
+        ui_err "下载的 Geo 规则库为空，已保留原文件。"
+        return 1
+    fi
+
+    if [[ -f "$cfg" ]] && ! XRAY_LOCATION_ASSET="${work}/new" "${NEXUS_BIN}/xray" run -test -c "$cfg" >/dev/null 2>&1; then
+        rm -rf -- "$work"
+        ui_err "新版 Geo 规则库校验失败，已保留原文件。"
+        return 1
+    fi
+
+    ui_service_active nexus-xray && was_active=1
+    for file in geoip.dat geosite.dat; do
+        if [[ -f "${NEXUS_BIN}/${file}" ]]; then
+            cp -a "${NEXUS_BIN}/${file}" "${work}/old/${file}" || { rm -rf -- "$work"; return 1; }
+        fi
+    done
+
+    local swapped=1
+    for file in geoip.dat geosite.dat; do
         if ! mv -f "${work}/new/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
             swapped=0
             break
@@ -99,19 +184,19 @@ upgrade_xray_binary() {
     fi
 
     if (( ! swapped )); then
-        for file in xray geoip.dat geosite.dat; do
+        for file in geoip.dat geosite.dat; do
             if [[ -f "${work}/old/${file}" ]]; then
                 mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
             fi
         done
         (( was_active )) && service_ctl restart nexus-xray >/dev/null 2>&1 || true
         rm -rf -- "$work"
-        ui_err "Xray-core 更新后启动失败，已自动回退到原版本。"
+        ui_err "Geo 规则库更新后重启失败，已自动回退到原文件。"
         return 1
     fi
 
     rm -rf -- "$work"
-    ui_ok "Xray-core 已更新: v${cur_ver:-未知} -> v${new_ver}"
+    ui_ok "Xray GeoIP / GeoSite 规则库已更新。"
 }
 
 build_xray_outbounds() {
@@ -140,30 +225,27 @@ upsert_xray_inbound() {
     local inbound_json="$1"
     local port="$2"
     local cfg="${NEXUS_DIR}/xray/config.json"
-    local routing_json
+    local routing_json tmp
     routing_json=$(build_xray_routing_json)
+    tmp=$(umask 077 && mktemp "${cfg}.XXXXXX") || return 1
 
+    local merged=0
     if [[ -s "$cfg" ]] && command -v jq >/dev/null 2>&1 && jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
-        local tmp="${cfg}.tmp"
         if echo "$routing_json" | jq -e '.routing' >/dev/null 2>&1; then
             jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 '.inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds | .routing = $r.routing' \
-                "$cfg" > "$tmp" 2>/dev/null
+                "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
         else
             jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
                 'del(.routing) | .inbounds = ((.inbounds // []) | map(select(.port != $p))) + [$inb] | .outbounds = $r.outbounds' \
-                "$cfg" > "$tmp" 2>/dev/null
+                "$cfg" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && merged=1
         fi
-        if [[ -s "$tmp" ]]; then
-            mv "$tmp" "$cfg"
-            return 0
-        fi
-        rm -f "$tmp"
     fi
 
-    local outbounds_block
-    outbounds_block=$(build_xray_outbounds)
-    cat > "$cfg" <<EOF
+    if (( ! merged )); then
+        local outbounds_block
+        outbounds_block=$(build_xray_outbounds)
+        cat > "$tmp" <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -172,6 +254,17 @@ upsert_xray_inbound() {
 ${outbounds_block}
 }
 EOF
+    fi
+
+    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    if ! "${NEXUS_BIN}/xray" run -test -c "$tmp" >/dev/null 2>&1; then
+        ui_err "Xray 配置文件校验失败："
+        "${NEXUS_BIN}/xray" run -test -c "$tmp" || true
+        rm -f "$tmp"
+        return 1
+    fi
+    ensure_nexus_user
+    chown "$NEXUS_USER" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
 }
 
 deploy_xray_service() {

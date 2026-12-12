@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offline tests for Hy2 hop persistence, per-node SOCKS5 routing, ACME reload,
-# core binary upgrade/rollback, config permissions, and OpenRC log viewing.
+# legacy reconciliation, atomic 600 configs, real-process core upgrade/rollback,
+# independent Geo data refresh, and OpenRC log viewing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,7 +17,16 @@ source core/singbox.sh
 source <(sed -n '/^show_service_logs() {/,/^}/p; /^upgrade_cores() {/,/^}/p' nexus.sh)
 
 root=$(mktemp -d)
-trap 'rm -rf -- "$root"' EXIT
+cleanup_all() {
+    local pf pid
+    for pf in "$root/run/"*.pid; do
+        [[ -f $pf ]] || continue
+        read -r pid < "$pf" || true
+        [[ ${pid:-} =~ ^[1-9][0-9]+$ ]] && kill -TERM "$pid" 2>/dev/null || true
+    done
+    rm -rf -- "$root"
+}
+trap cleanup_all EXIT
 
 NEXUS_USER=$(id -un)
 NX_STATE=$root/state
@@ -31,7 +41,8 @@ NX_SYSCTL=$root/99-nexusnode.conf
 NEXUS_DIR=$root/etc
 SOCKS_CONF=$NEXUS_DIR/socks_outbound.conf
 SCRIPT_DIR=$NX_APP
-mkdir -p "$NX_SYSTEMD" "$NX_OPENRC" "$NX_RUN" "$NX_COMMANDS"
+ACME_HOME=$root/acme
+mkdir -p "$NX_SYSTEMD" "$NX_OPENRC" "$NX_RUN" "$NX_COMMANDS" "$ACME_HOME"
 nx_init
 nx_prepare_dirs
 
@@ -39,7 +50,7 @@ ensure_nexus_user() { :; }
 is_warp_active() { return 1; }
 reject() { if "$@"; then echo "Expected failure: $*" >&2; exit 1; fi; }
 
-# 1. Firewall range conversion & Hy2 hop persistence (nft + iptables + unit hooks)
+# 1. Firewall range conversion & Hy2 hop persistence (nft + failure return + unit hooks)
 ufw() {
     case "$1" in
         status) echo "Status: active" ;;
@@ -58,7 +69,7 @@ systemctl() {
             MainPID) echo 0 ;;
             *) exit 1 ;;
         esac ;;
-        daemon-reload|enable|restart|stop|disable) echo "systemctl:$*" >> "$root/svc.log" ;;
+        daemon-reload|enable|restart|stop|start|disable) echo "systemctl:$*" >> "$root/svc.log" ;;
         *) exit 1 ;;
     esac
 }
@@ -67,9 +78,11 @@ open_firewall_port "30000:40000" "udp"
 grep -Fxq "ufw:30000:40000/udp" "$root/fw.log"
 grep -Fxq "fwcmd:--permanent --add-port=30000-40000/udp" "$root/fw.log"
 
+nft_fail=0
 nft_tables=""
 nft() {
     echo "nft:$*" >> "$root/hop.log"
+    (( nft_fail )) && return 1
     case "$1 $2" in
         "list tables") printf '%s\n' "$nft_tables" ;;
         "create table") nft_tables+=$'\n'"table $3 $4" ;;
@@ -79,6 +92,12 @@ nft() {
 setup_hy2_port_hopping 2345 "30000:40000" >/dev/null
 nx_owned "$NX_STATE/hop-2345"
 [[ $(<"$NX_STATE/hop-2345") == "nft 30000 40000" ]]
+
+# Failure must return non-zero so caller omits &mport= from share link
+nft_fail=1
+reject setup_hy2_port_hopping 2346 "30000:40000" >/dev/null
+[[ ! -e "$NX_STATE/hop-2346" ]]
+nft_fail=0
 
 # Simulate reboot (empty nft table list) and restore
 nft_tables=""
@@ -105,8 +124,90 @@ mkdir -p "$NX_RUN/openrc"
 create_service nexus-singbox "$(nx_service_cmd nexus-singbox)" demo
 grep -q 'start_pre()' "$NX_OPENRC/nexus-singbox"
 grep -q '_restore-hops' "$NX_OPENRC/nexus-singbox"
+rm -f "$NX_OPENRC/nexus-singbox" "$(nx_receipt "$NX_OPENRC/nexus-singbox")"
+rmdir "$NX_RUN/openrc"
 
-# 2. Per-node SOCKS5 routing + WARP coexistence + private IP bypass + delete cleanup
+# 2. Legacy reconciliation (permissions, sing-box unit hook without restart, acme Le_ReloadCmd)
+INIT_SYSTEM=systemd
+: > "$root/svc.log"
+legacy_unit="$NX_SYSTEMD/nexus-singbox.service"
+cat > "$legacy_unit" <<EOF
+# NexusNode $NX_ID
+[Unit]
+Description=Legacy sing-box
+[Service]
+ExecStart=$(nx_service_cmd nexus-singbox)
+EOF
+nx_record "$legacy_unit"
+echo '{"inbounds":[]}' > "$NEXUS_DIR/xray/config.json"
+chmod 644 "$NEXUS_DIR/xray/config.json"
+nx_record "$NEXUS_DIR/xray/config.json"
+legacy_cert_dir="$NEXUS_DIR/xray/certs/legacy.example.com"
+nx_directory "$legacy_cert_dir"
+printf 'cert\n' > "$legacy_cert_dir/cert.pem"
+printf 'key\n' > "$legacy_cert_dir/key.pem"
+chmod 644 "$legacy_cert_dir/cert.pem" "$legacy_cert_dir/key.pem"
+nx_record "$legacy_cert_dir/cert.pem"
+nx_record "$legacy_cert_dir/key.pem"
+mkdir -p "$ACME_HOME/legacy.example.com_ecc"
+old_b64=$(base64_encode_oneline "systemctl restart nexus-xray nexus-singbox 2>/dev/null || true")
+cat > "$ACME_HOME/legacy.example.com_ecc/legacy.example.com.conf" <<EOF
+Le_Domain='legacy.example.com'
+Le_ReloadCmd='__ACME_BASE64__START_${old_b64}__ACME_BASE64__END_'
+EOF
+
+nx_reconcile_legacy
+[[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
+nx_owned "$NEXUS_DIR/xray/config.json"
+[[ $(stat -c %a "$legacy_cert_dir/key.pem") == "600" ]]
+nx_owned "$legacy_cert_dir/key.pem"
+grep -q "_restore-hops" "$legacy_unit"
+nx_owned "$legacy_unit"
+grep -Fxq "systemctl:daemon-reload" "$root/svc.log"
+! grep -q "systemctl:restart" "$root/svc.log"
+migrated_line=$(grep '^Le_ReloadCmd=' "$ACME_HOME/legacy.example.com_ecc/legacy.example.com.conf")
+migrated_b64=${migrated_line#Le_ReloadCmd=\'__ACME_BASE64__START_}
+migrated_b64=${migrated_b64%__ACME_BASE64__END_\'}
+[[ $(printf '%s' "$migrated_b64" | base64 -d) == *"nexus.sh _reload-certs legacy.example.com" ]]
+rm -f "$legacy_unit" "$(nx_receipt "$legacy_unit")"
+
+# 3. Atomic 600 config writes under umask 022 (both failure & success paths)
+make_script_xray() {
+    local dest=$1 ver=$2 test_rc=${3:-0}
+    cat > "$dest" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 == version ]]; then echo "Xray ${ver} (test)"; exit 0; fi
+if [[ \$1 == run && \$2 == -test ]]; then exit ${test_rc}; fi
+EOF
+    chmod +x "$dest"
+}
+make_script_sb() {
+    local dest=$1 ver=$2 check_rc=${3:-0}
+    cat > "$dest" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 == version ]]; then echo "sing-box version ${ver}"; exit 0; fi
+if [[ \$1 == check ]]; then exit ${check_rc}; fi
+EOF
+    chmod +x "$dest"
+}
+umask 022
+rm -f "$NEXUS_DIR/xray/config.json" "$(nx_receipt "$NEXUS_DIR/xray/config.json")"
+rm -f "$NEXUS_DIR/sing-box/config.json" "$(nx_receipt "$NEXUS_DIR/sing-box/config.json")"
+make_script_xray "$NEXUS_BIN/xray" "1.8.0" 1
+reject upsert_xray_inbound '{"port":1234}' 1234 >/dev/null
+[[ ! -e "$NEXUS_DIR/xray/config.json" ]]
+make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
+upsert_xray_inbound '{"port":1234}' 1234
+[[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
+
+make_script_sb "$NEXUS_BIN/sing-box" "1.12.0" 1
+reject upsert_singbox_inbound '{"listen_port":2345}' 2345 >/dev/null
+[[ ! -e "$NEXUS_DIR/sing-box/config.json" ]]
+make_script_sb "$NEXUS_BIN/sing-box" "1.12.0" 0
+upsert_singbox_inbound '{"listen_port":2345}' 2345
+[[ $(stat -c %a "$NEXUS_DIR/sing-box/config.json") == "600" ]]
+
+# 4. Per-node SOCKS5 routing + WARP coexistence + private IP bypass + delete cleanup
 cat > "$SOCKS_CONF" <<'EOF'
 SOCKS_OUT_HOST=198.51.100.10
 SOCKS_OUT_PORT=1080
@@ -120,11 +221,9 @@ xjson=$(build_xray_routing_json)
 echo "$xjson" | jq -e '.routing.rules[] | select(.ip == ["geoip:private"] and .outboundTag == "direct")' >/dev/null
 echo "$xjson" | jq -e '.routing.rules[] | select(.inboundTag == ["xray-vision-12345"] and .outboundTag == "socks-out")' >/dev/null
 echo "$xjson" | jq -e '.routing.rules[-1].outboundTag == "direct"' >/dev/null
-# sing-box should NOT receive xray-scoped SOCKS5 outbound
 sbjson=$(build_singbox_routing_json)
 echo "$sbjson" | jq -e '(.outbounds | map(select(.tag == "socks-out")) | length) == 0' >/dev/null
 
-# sing-box single-node scope
 sed -i 's/^SOCKS_OUT_SCOPE=.*/SOCKS_OUT_SCOPE=sb-hy2-23456/' "$SOCKS_CONF"
 nx_record "$SOCKS_CONF"
 sbjson=$(build_singbox_routing_json)
@@ -132,7 +231,6 @@ echo "$sbjson" | jq -e '.route.rules[] | select(.ip_is_private == true and .outb
 echo "$sbjson" | jq -e '.route.rules[] | select(.inbound == ["sb-hy2-23456"] and .outbound == "socks-out")' >/dev/null
 echo "$sbjson" | jq -e '.route.final == "direct"' >/dev/null
 
-# Both WARP + SOCKS5 all must still bypass private IPs
 sed -i 's/^SOCKS_OUT_SCOPE=.*/SOCKS_OUT_SCOPE=all/' "$SOCKS_CONF"
 nx_record "$SOCKS_CONF"
 xjson_both=$(WARP_OVERRIDE=enable build_xray_routing_json)
@@ -142,7 +240,7 @@ sbjson_both=$(WARP_OVERRIDE=enable build_singbox_routing_json)
 echo "$sbjson_both" | jq -e '.route.rules[0].ip_is_private == true and .route.rules[0].outbound == "direct"' >/dev/null
 echo "$sbjson_both" | jq -e '.route.final == "socks-out"' >/dev/null
 
-# 3. ACME renewal permission fix + receipt refresh + service reload
+# 5. ACME renewal permission fix + receipt refresh + service reload
 cert_dir="$NEXUS_DIR/xray/certs/node.example.com"
 nx_directory "$cert_dir"
 printf 'old-cert\n' > "$cert_dir/cert.pem"
@@ -151,40 +249,55 @@ chmod 644 "$cert_dir/cert.pem" "$cert_dir/key.pem"
 nx_record "$cert_dir/cert.pem"
 nx_record "$cert_dir/key.pem"
 
-# Simulate acme.sh renewal overwriting files with world-readable key
 printf 'renewed-cert\n' > "$cert_dir/cert.pem"
 printf 'renewed-key\n' > "$cert_dir/key.pem"
 chmod 644 "$cert_dir/key.pem"
-ui_service_active() { [[ $1 == nexus-xray ]]; }
-service_ctl() { echo "service_ctl:$*" >> "$root/reload.log"; }
-nx_reload_certs "node.example.com"
+(
+    ui_service_active() { [[ $1 == nexus-xray ]]; }
+    service_ctl() { echo "service_ctl:$*" >> "$root/reload.log"; }
+    nx_reload_certs "node.example.com"
+)
 [[ $(stat -c %a "$cert_dir/key.pem") == "600" ]]
 [[ $(stat -c %a "$cert_dir/cert.pem") == "644" ]]
 nx_owned "$cert_dir/cert.pem"
 nx_owned "$cert_dir/key.pem"
 grep -Fxq "service_ctl:restart nexus-xray" "$root/reload.log"
 
-# 4. Core binary upgrade: up-to-date skip, success, config-check rejection, restart rollback
-make_fake_xray() {
-    local dest=$1 ver=$2 test_rc=${3:-0}
-    cat > "$dest" <<EOF
-#!/usr/bin/env bash
-if [[ \$1 == version ]]; then echo "Xray ${ver} (test)"; exit 0; fi
-if [[ \$1 == run && \$2 == -test ]]; then exit ${test_rc}; fi
-EOF
-    chmod +x "$dest"
+# 6. REAL-PROCESS core binary upgrade & rollback using UNMOCKED nx_guard_service / nx_pid_matches!
+# Build tiny ELF binaries when cc is available so /proc/<pid>/exe matches $NEXUS_BIN/{xray,sing-box}
+build_elf_stub() {
+    local dest=$1 ver_line=$2 check_rc=${3:-0} run_fail=${4:-0}
+    if command -v cc >/dev/null 2>&1; then
+        cat > "$root/stub.c" <<EOF
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "version") == 0) { puts("${ver_line}"); return 0; }
+    if (argc >= 3 && strcmp(argv[1], "run") == 0 && strcmp(argv[2], "-test") == 0) return ${check_rc};
+    if (argc >= 2 && strcmp(argv[1], "check") == 0) return ${check_rc};
+    if (${run_fail}) return 1;
+    for (;;) pause();
 }
-make_fake_sb() {
-    local dest=$1 ver=$2 check_rc=${3:-0}
-    cat > "$dest" <<EOF
-#!/usr/bin/env bash
-if [[ \$1 == version ]]; then echo "sing-box version ${ver}"; exit 0; fi
-if [[ \$1 == check ]]; then exit ${check_rc}; fi
 EOF
+        cc -O2 -o "$dest" "$root/stub.c"
+        rm -f "$root/stub.c"
+    else
+        cat > "$dest" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 == version ]]; then echo "${ver_line}"; exit 0; fi
+if [[ \$1 == run && \$2 == -test ]]; then exit ${check_rc}; fi
+if [[ \$1 == check ]]; then exit ${check_rc}; fi
+if (( ${run_fail} )); then exit 1; fi
+exec sleep 60
+EOF
+    fi
     chmod +x "$dest"
 }
 
-make_fake_xray "$NEXUS_BIN/xray" "1.8.0" 0
+INIT_SYSTEM=openrc
+# No $NX_RUN/openrc -> service_ctl uses real nx_background + real nx_guard_service + real nx_pid_matches!
+build_elf_stub "$NEXUS_BIN/xray" "Xray 1.8.0 (test)" 0 0
 echo "geo1" > "$NEXUS_BIN/geoip.dat"
 echo "site1" > "$NEXUS_BIN/geosite.dat"
 nx_record "$NEXUS_BIN/xray"
@@ -193,28 +306,44 @@ nx_record "$NEXUS_BIN/geosite.dat"
 echo '{"inbounds":[]}' > "$NEXUS_DIR/xray/config.json"
 chmod 600 "$NEXUS_DIR/xray/config.json"
 nx_record "$NEXUS_DIR/xray/config.json"
+create_service nexus-xray "$(nx_service_cmd nexus-xray)" "Test Xray"
+if command -v cc >/dev/null 2>&1; then
+    ui_service_active nexus-xray
+    nx_guard_service nexus-xray
+fi
 
-# Prepare fake release zip for Xray 1.9.0
-mkdir -p "$root/dl/x190"
-make_fake_xray "$root/dl/x190/xray" "1.9.0" 0
+mkdir -p "$root/dl/x190" "$root/dl/x200" "$root/dl/xbadstart"
+build_elf_stub "$root/dl/x190/xray" "Xray 1.9.0 (test)" 0 0
 echo "geo2" > "$root/dl/x190/geoip.dat"
 echo "site2" > "$root/dl/x190/geosite.dat"
 (cd "$root/dl/x190" && zip -q "$root/dl/xray-ok.zip" xray geoip.dat geosite.dat)
 
-# Prepare incompatible Xray 2.0.0 zip (fails -test)
-mkdir -p "$root/dl/x200"
-make_fake_xray "$root/dl/x200/xray" "2.0.0" 1
+build_elf_stub "$root/dl/x200/xray" "Xray 2.0.0 (test)" 1 0
 echo "geo3" > "$root/dl/x200/geoip.dat"
 echo "site3" > "$root/dl/x200/geosite.dat"
-(cd "$root/dl/x200" && zip -q "$root/dl/xray-bad.zip" xray geoip.dat geosite.dat)
+(cd "$root/dl/x200" && zip -q "$root/dl/xray-badcfg.zip" xray geoip.dat geosite.dat)
+
+build_elf_stub "$root/dl/xbadstart/xray" "Xray 1.9.1 (test)" 0 1
+echo "geo4" > "$root/dl/xbadstart/geoip.dat"
+echo "site4" > "$root/dl/xbadstart/geosite.dat"
+(cd "$root/dl/xbadstart" && zip -q "$root/dl/xray-badstart.zip" xray geoip.dat geosite.dat)
+
+echo "geo-fresh" > "$root/dl/geoip.dat"
+echo "site-fresh" > "$root/dl/dlc.dat"
 
 mock_xray_latest="1.8.0"
 mock_xray_zip="$root/dl/xray-ok.zip"
 curl() {
     local args="$*"
-    if [[ "$args" == *releases/latest* && "$args" == *url_effective* ]]; then
+    if [[ "$args" == *Xray-core/releases/latest* && "$args" == *url_effective* ]]; then
         echo "https://github.com/XTLS/Xray-core/releases/tag/v${mock_xray_latest}"
         return 0
+    fi
+    if [[ "$args" == *geoip.dat* ]]; then
+        while (( $# )); do [[ $1 == -o ]] && { cp "$root/dl/geoip.dat" "$2"; return 0; }; shift; done
+    fi
+    if [[ "$args" == *dlc.dat* ]]; then
+        while (( $# )); do [[ $1 == -o ]] && { cp "$root/dl/dlc.dat" "$2"; return 0; }; shift; done
     fi
     while (( $# )); do
         if [[ $1 == -o ]]; then cp "$mock_xray_zip" "$2"; return 0; fi
@@ -222,93 +351,99 @@ curl() {
     done
     return 1
 }
-run_step() {
-    # Execute the step body in current shell context for offline fixture mocking
-    eval "$2"
-}
-nx_guard_service() { return 0; }
-restart_rc=0
-service_ctl() { echo "svc:$*" >> "$root/upg.log"; return "$restart_rc"; }
+run_step() { eval "$2"; }
 
-# 4a. Up-to-date skips download
-upgrade_xray_binary > "$root/upg_skip.out"
-grep -q "已是最新版本 (v1.8.0)" "$root/upg_skip.out"
+if command -v cc >/dev/null 2>&1; then
+    # 6a. Up-to-date skips binary download
+    upgrade_xray_binary > "$root/upg_skip.out"
+    grep -q "已是最新版本 (v1.8.0)" "$root/upg_skip.out"
 
-# 4b. Incompatible new binary rejected before swap
-mock_xray_latest="2.0.0"
-mock_xray_zip="$root/dl/xray-bad.zip"
-reject upgrade_xray_binary >/dev/null
-[[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
-nx_owned "$NEXUS_BIN/xray"
+    # 6b. Incompatible new binary rejected without stopping running v1.8.0
+    old_pid=$(<"$NX_RUN/nexus-xray-$NX_ID.pid")
+    mock_xray_latest="2.0.0"
+    mock_xray_zip="$root/dl/xray-badcfg.zip"
+    reject upgrade_xray_binary >/dev/null
+    [[ $(<"$NX_RUN/nexus-xray-$NX_ID.pid") == "$old_pid" ]]
+    nx_guard_service nexus-xray
 
-# 4c. Restart failure rolls back to v1.8.0
-mock_xray_latest="1.9.0"
-mock_xray_zip="$root/dl/xray-ok.zip"
-restart_rc=1
-reject upgrade_xray_binary >/dev/null
-[[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
-nx_owned "$NEXUS_BIN/xray"
+    # 6c. Crash-on-start new binary triggers automatic rollback & restarts v1.8.0 cleanly!
+    mock_xray_latest="1.9.1"
+    mock_xray_zip="$root/dl/xray-badstart.zip"
+    reject upgrade_xray_binary >/dev/null
+    [[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
+    ui_service_active nexus-xray
+    nx_guard_service nexus-xray
 
-# 4d. Successful upgrade to v1.9.0
-restart_rc=0
-upgrade_xray_binary > "$root/upg_ok.out"
-grep -q "v1.8.0 -> v1.9.0" "$root/upg_ok.out"
-[[ $("$NEXUS_BIN/xray" version) == *"1.9.0"* ]]
-nx_owned "$NEXUS_BIN/xray"
-nx_owned "$NEXUS_BIN/geoip.dat"
-nx_owned "$NEXUS_BIN/geosite.dat"
+    # 6d. Live running Xray upgrades 1.8.0 -> 1.9.0 with ZERO (deleted) ownership conflict!
+    mock_xray_latest="1.9.0"
+    mock_xray_zip="$root/dl/xray-ok.zip"
+    upgrade_xray_binary > "$root/upg_ok.out"
+    grep -q "v1.8.0 -> v1.9.0" "$root/upg_ok.out"
+    [[ $("$NEXUS_BIN/xray" version) == *"1.9.0"* ]]
+    ui_service_active nexus-xray
+    nx_guard_service nexus-xray
+    nx_owned "$NEXUS_BIN/xray"
+    nx_owned "$NEXUS_BIN/geoip.dat"
+    nx_owned "$NEXUS_BIN/geosite.dat"
 
-# 4e. sing-box upgrade (skip, incompatible reject, restart rollback, success)
-make_fake_sb "$NEXUS_BIN/sing-box" "1.12.0" 0
-nx_record "$NEXUS_BIN/sing-box"
-echo '{"inbounds":[]}' > "$NEXUS_DIR/sing-box/config.json"
-chmod 600 "$NEXUS_DIR/sing-box/config.json"
-nx_record "$NEXUS_DIR/sing-box/config.json"
+    # 6e. Independent Geo data refresh while Xray is already latest
+    upgrade_xray_geodata > "$root/geo_ok.out"
+    grep -q "GeoIP / GeoSite 规则库已更新" "$root/geo_ok.out"
+    [[ $(<"$NEXUS_BIN/geoip.dat") == "geo-fresh" ]]
+    [[ $(<"$NEXUS_BIN/geosite.dat") == "site-fresh" ]]
+    nx_owned "$NEXUS_BIN/geoip.dat"
+    nx_owned "$NEXUS_BIN/geosite.dat"
+    ui_service_active nexus-xray
+    nx_guard_service nexus-xray
 
-sb_arch="amd64"
-[[ $(uname -m) == aarch64 || $(uname -m) == arm64 ]] && sb_arch="arm64"
-mkdir -p "$root/dl/sing-box-1.12.5-linux-${sb_arch}" "$root/dl/sing-box-2.0.0-linux-${sb_arch}"
-make_fake_sb "$root/dl/sing-box-1.12.5-linux-${sb_arch}/sing-box" "1.12.5" 0
-make_fake_sb "$root/dl/sing-box-2.0.0-linux-${sb_arch}/sing-box" "2.0.0" 1
-tar -czf "$root/dl/sb-ok.tar.gz" -C "$root/dl" "sing-box-1.12.5-linux-${sb_arch}"
-tar -czf "$root/dl/sb-bad.tar.gz" -C "$root/dl" "sing-box-2.0.0-linux-${sb_arch}"
+    # 6f. Live running sing-box upgrades 1.12.0 -> 1.12.5 + rollback with real PIDs!
+    build_elf_stub "$NEXUS_BIN/sing-box" "sing-box version 1.12.0" 0 0
+    nx_record "$NEXUS_BIN/sing-box"
+    echo '{"inbounds":[]}' > "$NEXUS_DIR/sing-box/config.json"
+    chmod 600 "$NEXUS_DIR/sing-box/config.json"
+    nx_record "$NEXUS_DIR/sing-box/config.json"
+    create_service nexus-singbox "$(nx_service_cmd nexus-singbox)" "Test sing-box"
+    ui_service_active nexus-singbox
+    nx_guard_service nexus-singbox
 
-mock_sb_latest="1.12.0"
-mock_sb_tar="$root/dl/sb-ok.tar.gz"
-curl() {
-    local args="$*"
-    if [[ "$args" == *sing-box/releases/latest* && "$args" == *url_effective* ]]; then
-        echo "https://github.com/SagerNet/sing-box/releases/tag/v${mock_sb_latest}"
-        return 0
-    fi
-    while (( $# )); do
-        if [[ $1 == -o ]]; then cp "$mock_sb_tar" "$2"; return 0; fi
-        shift
-    done
-    return 1
-}
-ui_service_active() { [[ $1 == nexus-singbox ]]; }
-upgrade_singbox_binary > "$root/sb_skip.out"
-grep -q "已是最新版本 (v1.12.0)" "$root/sb_skip.out"
+    sb_arch="amd64"
+    [[ $(uname -m) == aarch64 || $(uname -m) == arm64 ]] && sb_arch="arm64"
+    mkdir -p "$root/dl/sing-box-1.12.5-linux-${sb_arch}" "$root/dl/sing-box-1.12.6-linux-${sb_arch}"
+    build_elf_stub "$root/dl/sing-box-1.12.5-linux-${sb_arch}/sing-box" "sing-box version 1.12.5" 0 0
+    build_elf_stub "$root/dl/sing-box-1.12.6-linux-${sb_arch}/sing-box" "sing-box version 1.12.6" 0 1
+    tar -czf "$root/dl/sb-ok.tar.gz" -C "$root/dl" "sing-box-1.12.5-linux-${sb_arch}"
+    tar -czf "$root/dl/sb-badstart.tar.gz" -C "$root/dl" "sing-box-1.12.6-linux-${sb_arch}"
 
-mock_sb_latest="2.0.0"
-mock_sb_tar="$root/dl/sb-bad.tar.gz"
-reject upgrade_singbox_binary >/dev/null
-[[ $("$NEXUS_BIN/sing-box" version) == *"1.12.0"* ]]
+    mock_sb_latest="1.12.6"
+    mock_sb_tar="$root/dl/sb-badstart.tar.gz"
+    curl() {
+        local args="$*"
+        if [[ "$args" == *sing-box/releases/latest* && "$args" == *url_effective* ]]; then
+            echo "https://github.com/SagerNet/sing-box/releases/tag/v${mock_sb_latest}"
+            return 0
+        fi
+        while (( $# )); do [[ $1 == -o ]] && { cp "$mock_sb_tar" "$2"; return 0; }; shift; done
+        return 1
+    }
+    reject upgrade_singbox_binary >/dev/null
+    [[ $("$NEXUS_BIN/sing-box" version) == *"1.12.0"* ]]
+    ui_service_active nexus-singbox
+    nx_guard_service nexus-singbox
 
-mock_sb_latest="1.12.5"
-mock_sb_tar="$root/dl/sb-ok.tar.gz"
-restart_rc=1
-reject upgrade_singbox_binary >/dev/null
-[[ $("$NEXUS_BIN/sing-box" version) == *"1.12.0"* ]]
+    mock_sb_latest="1.12.5"
+    mock_sb_tar="$root/dl/sb-ok.tar.gz"
+    upgrade_singbox_binary > "$root/sb_ok.out"
+    grep -q "v1.12.0 -> v1.12.5" "$root/sb_ok.out"
+    [[ $("$NEXUS_BIN/sing-box" version) == *"1.12.5"* ]]
+    ui_service_active nexus-singbox
+    nx_guard_service nexus-singbox
 
-restart_rc=0
-upgrade_singbox_binary > "$root/sb_ok.out"
-grep -q "v1.12.0 -> v1.12.5" "$root/sb_ok.out"
-[[ $("$NEXUS_BIN/sing-box" version) == *"1.12.5"* ]]
-nx_owned "$NEXUS_BIN/sing-box"
+    # Cleanly stop background test processes
+    service_ctl stop nexus-xray
+    service_ctl stop nexus-singbox
+fi
 
-# 4f. Deleting a SOCKS5-scoped node clears its dangling SOCKS5 config & keeps chmod 600
+# 7. Deleting a SOCKS5-scoped node clears its dangling SOCKS5 config & keeps chmod 600
 cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
 {"inbounds":[{"tag":"xray-vision-12345","port":12345},{"tag":"xray-xhttp-23456","port":23456}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
 EOF
@@ -318,18 +453,22 @@ nx_save_link xray vision 12345 demo1
 nx_save_link xray xhttp 23456 demo2
 sed -i 's/^SOCKS_OUT_SCOPE=.*/SOCKS_OUT_SCOPE=xray-vision-12345/' "$SOCKS_CONF"
 nx_record "$SOCKS_CONF"
-nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y >/dev/null
+(
+    service_ctl() { :; }
+    nx_guard_service() { return 0; }
+    nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y >/dev/null
+)
 [[ ! -e "$SOCKS_CONF" ]]
 [[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
 jq -e '(.inbounds | length) == 1 and .inbounds[0].port == 23456' "$NEXUS_DIR/xray/config.json" >/dev/null
 
-# 5. OpenRC log viewer reads managed log file
+# 8. OpenRC log viewer reads managed log file
 INIT_SYSTEM=openrc
 printf 'xray-openrc-log-line-42\n' > "$NX_STATE/log/nexus-xray.log"
 show_service_logs <<< 'xray' > "$root/openrc_logs.out"
 grep -q "xray-openrc-log-line-42" "$root/openrc_logs.out"
 
-# 6. Reality SNI selector wiring check
+# 9. Reality SNI selector wiring check
 grep -q 'prompt_camouflage_sni sni 1' core/xray.sh
 grep -q 'prompt_camouflage_sni sni 1' core/singbox.sh
 

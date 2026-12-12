@@ -79,16 +79,28 @@ upgrade_cores() {
     case "$target" in
         xray)    upgrade_xray_binary || rc=1 ;;
         singbox) upgrade_singbox_binary || rc=1 ;;
+        geo)     upgrade_xray_geodata || rc=1 ;;
         all|'')
             if [[ ! -x "${NEXUS_BIN}/xray" && ! -x "${NEXUS_BIN}/sing-box" ]]; then
                 ui_warn "当前尚未安装 Xray-core 或 sing-box 内核。"
                 return 0
             fi
-            upgrade_xray_binary || rc=1
+            if [[ -x "${NEXUS_BIN}/xray" ]]; then
+                local before_ver after_ver
+                before_ver=$("${NEXUS_BIN}/xray" version 2>/dev/null | awk 'NR==1{print $2}' || true)
+                if upgrade_xray_binary; then
+                    after_ver=$("${NEXUS_BIN}/xray" version 2>/dev/null | awk 'NR==1{print $2}' || true)
+                    if [[ -n "$before_ver" && "$before_ver" == "$after_ver" ]]; then
+                        upgrade_xray_geodata || rc=1
+                    fi
+                else
+                    rc=1
+                fi
+            fi
             upgrade_singbox_binary || rc=1
             ;;
         *)
-            ui_err "未知内核: ${target} (可选: xray | singbox | all)"
+            ui_err "未知目标: ${target} (可选: xray | singbox | geo | all)"
             return 1
             ;;
     esac
@@ -173,7 +185,7 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   nexus doctor [--fix]               检查系统状态，--fix 尝试校时和重启节点
   nexus tune [status|restore]        查看网络调优菜单、状态或恢复原值
   nexus tune bbr|mild|fast|udp       预览调优方案并确认
-  nexus upgrade [xray|singbox]       平滑升级已安装的 Xray-core / sing-box 内核
+  nexus upgrade [xray|singbox|geo]   平滑升级内核或独立刷新 Xray Geo 规则库
   nexus links                        输出当前所有节点分享链接
   nexus rm [xray|singbox]            单独卸载指定内核的服务与配置
   nexus uninstall                    卸载本机已登记的 NexusNode 资源
@@ -424,6 +436,7 @@ case ${1:-} in
     rm|uninstall) handle_cli_args "$@"; exit $? ;;
 esac
 nx_init && nx_prepare_dirs && nx_register_commands "$SCRIPT_DIR" || { ui_err '初始化失败，请检查安装目录及归属标识。'; exit 1; }
+nx_reconcile_legacy 2>/dev/null || true
 if [[ $# -gt 0 ]]; then
     handle_cli_args "$@"
 else
