@@ -112,12 +112,19 @@ upgrade_xray_binary() {
         if (( was_active )) && ui_service_active nexus-xray; then
             service_ctl stop nexus-xray >/dev/null 2>&1 || true
         fi
+        local restore_ok=1 rollback_ok=1
         for file in xray geoip.dat geosite.dat; do
             if [[ -f "${work}/old/${file}" ]]; then
-                mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
+                if ! mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                    restore_ok=0
+                    rollback_ok=0
+                fi
             fi
         done
-        local rollback_ok=1
+        if (( ! restore_ok )); then
+            ui_err "Xray-core 更新后启动失败，且旧文件或归属记录回退异常，备份已保留在 ${work}/old。"
+            return 1
+        fi
         if (( was_active )); then
             if ! service_ctl start nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
                 rollback_ok=0
@@ -193,12 +200,19 @@ upgrade_xray_geodata() {
     fi
 
     if (( ! swapped )); then
+        local restore_ok=1 rollback_ok=1
         for file in geoip.dat geosite.dat; do
             if [[ -f "${work}/old/${file}" ]]; then
-                mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}" || true
+                if ! mv -f "${work}/old/${file}" "${NEXUS_BIN}/${file}" || ! nx_record "${NEXUS_BIN}/${file}"; then
+                    restore_ok=0
+                    rollback_ok=0
+                fi
             fi
         done
-        local rollback_ok=1
+        if (( ! restore_ok )); then
+            ui_err "Geo 规则库更新失败，且原文件或归属记录回退异常，备份已保留在 ${work}/old。"
+            return 1
+        fi
         if (( was_active )); then
             if ! service_ctl restart nexus-xray >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-xray || ! nx_check_service nexus-xray 2>/dev/null; then
                 rollback_ok=0

@@ -50,13 +50,19 @@ EOF
         chown "$NEXUS_USER" "$f" && chmod 600 "$f" && nx_record "$f" || return 1
     done
     create_service "nexus-warp" "${NEXUS_BIN}/wireproxy -c ${NEXUS_DIR}/warp/wireproxy.conf" "NexusNode Cloudflare WARP Local Outbound" || return 1
-    sync_warp_routing "enable"
+    if ! sync_warp_routing "enable"; then
+        ui_err "WARP 出口已启动，但部分节点路由同步失败，请检查日志。"
+        return 1
+    fi
     ui_ok "WARP 本地分流出口已就绪 (127.0.0.1:40000)"
 }
 
 disable_warp_outbound() {
     service_ctl stop "nexus-warp" || return 1
-    sync_warp_routing "disable"
+    if ! sync_warp_routing "disable"; then
+        ui_err "WARP 服务已停用，但部分节点路由回退失败，请检查日志。"
+        return 1
+    fi
     ui_ok "已停用 WARP 分流服务"
 }
 

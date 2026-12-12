@@ -355,6 +355,9 @@ EOF
 
 disable_socks_outbound() {
     nx_remove "$SOCKS_CONF" || return 1
+    if ! apply_all_routing; then
+        ui_err "已清除 SOCKS5 出口配置，但部分节点路由同步失败，请检查日志。"
+        return 1
+    fi
     ui_ok "已清除 SOCKS5 出口配置。"
-    apply_all_routing
 }

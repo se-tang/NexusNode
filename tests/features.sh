@@ -175,6 +175,23 @@ Le_Domain='custom.example.com'
 Le_ReloadCmd='__ACME_BASE64__START_${custom_b64}__ACME_BASE64__END_'
 EOF
 
+# Third cert simulating r67 user: callback ALREADY migrated to _reload-certs, but receipts still stale!
+r67_cert_dir="$NEXUS_DIR/xray/certs/r67.example.com"
+nx_directory "$r67_cert_dir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -keyout "$r67_cert_dir/key.pem" -out "$r67_cert_dir/cert.pem" -subj "/CN=r67.example.com" 2>/dev/null
+nx_record "$r67_cert_dir/cert.pem"
+nx_record "$r67_cert_dir/key.pem"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 \
+    -keyout "$r67_cert_dir/key.pem" -out "$r67_cert_dir/cert.pem" -subj "/CN=r67.example.com" 2>/dev/null
+chmod 644 "$r67_cert_dir/cert.pem" "$r67_cert_dir/key.pem"
+mkdir -p "$ACME_HOME/r67.example.com_ecc"
+r67_b64=$(base64_encode_oneline "bash ${NX_APP}/nexus.sh _reload-certs r67.example.com")
+cat > "$ACME_HOME/r67.example.com_ecc/r67.example.com.conf" <<EOF
+Le_Domain='r67.example.com'
+Le_ReloadCmd='__ACME_BASE64__START_${r67_b64}__ACME_BASE64__END_'
+EOF
+
 # Verify chown runs BEFORE chmod 600 on legacy root-owned files, and failed chown skips chmod 600
 (
     NEXUS_USER="nexus_mock"
@@ -207,6 +224,10 @@ migrated_b64=${migrated_b64%__ACME_BASE64__END_\'}
 [[ $(printf '%s' "$migrated_b64" | base64 -d) == *"nexus.sh _reload-certs legacy.example.com" ]]
 # Custom reloadcmd must remain untouched
 grep -Fq "$custom_b64" "$ACME_HOME/custom.example.com_ecc/custom.example.com.conf"
+# r67 cert (already-migrated callback, stale receipts) must now be owned & 600 key so uninstall succeeds
+[[ $(stat -c %a "$r67_cert_dir/key.pem") == "600" ]]
+nx_owned "$r67_cert_dir/cert.pem"
+nx_owned "$r67_cert_dir/key.pem"
 rm -f "$legacy_unit" "$(nx_receipt "$legacy_unit")"
 
 # 3. Atomic 600 config writes under umask 022 + STRICT .json extension check (matching real Xray!)
@@ -580,9 +601,22 @@ fi
     [[ $start_calls == 2 ]]
     [[ $("$NEXUS_BIN/xray" version) == *"1.8.0"* ]]
     nx_owned "$NEXUS_BIN/xray"
+
+    # 6h. Rollback file-restore failure must preserve backup dir and NOT claim rollback succeeded
+    start_calls=0
+    mv() {
+        if [[ "$*" == */old/xray* ]]; then return 1; fi
+        command mv "$@"
+    }
+    reject upgrade_xray_binary > "$root/rb_fail.out"
+    ! grep -q "已自动回退到原版本" "$root/rb_fail.out"
+    grep -q "备份已保留在" "$root/rb_fail.out"
+    backup_left=$(find "$NX_STATE" -maxdepth 3 -path '*/old/xray' | head -n 1)
+    [[ -f "$backup_left" ]]
+    rm -rf "${backup_left%/old/xray}"
 )
 
-# 7. Deleting a SOCKS5-scoped node clears its dangling SOCKS5 config & keeps chmod 600
+# 7. Deleting a SOCKS5-scoped node clears its dangling SOCKS5 config & propagates routing failure
 cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
 {"inbounds":[{"tag":"xray-vision-12345","port":12345},{"tag":"xray-xhttp-23456","port":23456}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
 EOF
@@ -601,6 +635,39 @@ nx_record "$SOCKS_CONF"
 [[ ! -e "$SOCKS_CONF" ]]
 [[ $(stat -c %a "$NEXUS_DIR/xray/config.json") == "600" ]]
 jq -e '(.inbounds | length) == 1 and .inbounds[0].port == 23456' "$NEXUS_DIR/xray/config.json" >/dev/null
+
+# 7b. Routing failure propagation in disable_warp_outbound & nx_delete_node
+(
+    make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
+    nx_record "$NEXUS_BIN/xray"
+    service_ctl() { [[ $1 == stop && $2 == nexus-warp ]] && return 0; return 1; }
+    ui_service_active() { return 1; }
+    reject disable_warp_outbound > "$root/warp_fail.out"
+    ! grep -q "已停用 WARP 分流服务" "$root/warp_fail.out"
+)
+cat > "$NEXUS_DIR/xray/config.json" <<'EOF'
+{"inbounds":[{"tag":"xray-vision-12345","port":12345},{"tag":"xray-xhttp-23456","port":23456}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}
+EOF
+chmod 600 "$NEXUS_DIR/xray/config.json"
+nx_record "$NEXUS_DIR/xray/config.json"
+nx_save_link xray vision 12345 demo1
+cat > "$SOCKS_CONF" <<'EOF'
+SOCKS_OUT_HOST=198.51.100.10
+SOCKS_OUT_PORT=1080
+SOCKS_OUT_USER=alice
+SOCKS_OUT_PASS=s3cr3t
+SOCKS_OUT_SCOPE=xray-vision-12345
+EOF
+nx_record "$SOCKS_CONF"
+(
+    make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
+    nx_record "$NEXUS_BIN/xray"
+    service_ctl() { return 1; }
+    ui_service_active() { return 1; }
+    nx_guard_service() { return 0; }
+    reject nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y > "$root/del_fail.out"
+    ! grep -q "已删除节点 xray_vision_12345 并清理其专属 SOCKS5 出口规则" "$root/del_fail.out"
+)
 
 # 8. OpenRC log viewer reads managed log file
 INIT_SYSTEM=openrc

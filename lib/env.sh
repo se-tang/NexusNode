@@ -225,17 +225,23 @@ nx_reconcile_legacy() {
     fi
 
     if declare -F nx_migrate_acme_reloadcmd >/dev/null 2>&1; then
-        local cert_sub domain
+        local cert_sub domain mig_rc
         for cert_sub in "$NEXUS_DIR"/xray/certs/*; do
             [[ -d $cert_sub && ! -L $cert_sub ]] || continue
             domain=${cert_sub##*/}
             # Check receipt existence (not only pre-renewal digest) so certs already renewed
-            # by legacy acme.sh callbacks still migrate cleanly and refresh receipts for uninstall.
+            # by legacy acme.sh callbacks (including r67 installs where callback was migrated
+            # before receipts were refreshed) reconcile cleanly for uninstall.
             if [[ -f "$cert_sub/cert.pem" && ! -L "$cert_sub/cert.pem" ]] &&
                [[ -f "$cert_sub/key.pem" && ! -L "$cert_sub/key.pem" ]] &&
                [[ -e $(nx_receipt "$cert_sub/cert.pem") && -e $(nx_receipt "$cert_sub/key.pem") ]]; then
-                if nx_migrate_acme_reloadcmd "$domain" 2>/dev/null; then
-                    if command -v openssl >/dev/null 2>&1 && openssl x509 -in "$cert_sub/cert.pem" -noout >/dev/null 2>&1; then
+                mig_rc=0
+                nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || mig_rc=$?
+                if (( mig_rc == 0 || mig_rc == 3 )) &&
+                   { ! nx_owned "$cert_sub/cert.pem" || ! nx_owned "$cert_sub/key.pem"; }; then
+                    if command -v openssl >/dev/null 2>&1 &&
+                       openssl x509 -in "$cert_sub/cert.pem" -noout >/dev/null 2>&1 &&
+                       openssl pkey -in "$cert_sub/key.pem" -noout >/dev/null 2>&1; then
                         if (( ! user_ready )); then
                             ensure_nexus_user
                             user_ready=1

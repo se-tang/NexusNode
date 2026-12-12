@@ -147,10 +147,17 @@ nx_delete_node() {
     if declare -F load_socks_outbound >/dev/null 2>&1; then
         load_socks_outbound
         if [[ "$SOCKS_OUT_SCOPE" == "$node_tag" ]]; then
-            nx_remove "$SOCKS_CONF" 2>/dev/null || true
-            apply_all_routing
-            ui_ok "已删除节点 ${name%.txt} 并清理其专属 SOCKS5 出口规则"
-            return 0
+            if ! nx_remove "$SOCKS_CONF"; then
+                ui_err "节点 ${name%.txt} 已移除，但清理专属 SOCKS5 配置失败。"
+                return 1
+            fi
+            if apply_all_routing; then
+                ui_ok "已删除节点 ${name%.txt} 并清理其专属 SOCKS5 出口规则"
+                return 0
+            else
+                ui_err "节点 ${name%.txt} 已移除，但路由同步或服务重启失败，请检查日志。"
+                return 1
+            fi
         fi
     fi
     service_ctl restart "nexus-$key" && ui_ok "已删除节点 ${name%.txt}" || { ui_err '配置已更新，服务重启失败。'; return 1; }

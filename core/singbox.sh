@@ -119,8 +119,15 @@ upgrade_singbox_binary() {
         if (( was_active )) && ui_service_active nexus-singbox; then
             service_ctl stop nexus-singbox >/dev/null 2>&1 || true
         fi
-        mv -f "${work}/old/sing-box" "${NEXUS_BIN}/sing-box" && nx_record "${NEXUS_BIN}/sing-box" || true
-        local rollback_ok=1
+        local restore_ok=1 rollback_ok=1
+        if ! mv -f "${work}/old/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "${NEXUS_BIN}/sing-box"; then
+            restore_ok=0
+            rollback_ok=0
+        fi
+        if (( ! restore_ok )); then
+            ui_err "sing-box 更新后启动失败，且旧文件或归属记录回退异常，备份已保留在 ${work}/old。"
+            return 1
+        fi
         if (( was_active )); then
             if ! service_ctl start nexus-singbox >/dev/null 2>&1 || ! sleep 1 || ! ui_service_active nexus-singbox || ! nx_check_service nexus-singbox 2>/dev/null; then
                 rollback_ok=0
