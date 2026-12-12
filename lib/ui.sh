@@ -27,7 +27,7 @@ ui_ok()    { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
 ui_warn()  { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
 ui_err()   { printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$1"; }
 
-# Silent Task Runner with Braille Spinne
+# Silent Task Runner with Braille Spinner
 # Usage: run_step "Installing dependencies..." "apt-get update && apt-get install -y curl jq"
 run_step() {
     local msg="$1"
@@ -102,7 +102,7 @@ ui_layout() {
 }
 
 ui_rule() {
-    local ba
+    local bar
     printf -v bar '%*s' "${UI_WIDTH:-68}" ''
     printf '  %s%s%s\n' "$C_RULE" "${bar// /─}" "$C_RESET"
 }
