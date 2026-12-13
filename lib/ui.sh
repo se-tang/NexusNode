@@ -180,10 +180,28 @@ ui_service_active() {
     fi
 }
 
+# Accept padded decimal menu numbers without Bash octal parsing or overflow.
+ui_menu_index() {
+    local number=$1 limit=$2
+    [[ $number =~ ^[0-9]{1,9}$ ]] && (( 10#$number >= 1 && 10#$number <= limit )) || return 1
+    printf '%d' "$((10#$number - 1))"
+}
+
+ui_node_count() {
+    local cfg=$1 count
+    if [[ ! -e $cfg && ! -L $cfg ]]; then printf '0'; return; fi
+    if count=$(nx_inbounds "$cfg" '.inbounds | select(type == "array") | length' 2>/dev/null) &&
+       [[ $count =~ ^[0-9]+$ ]]; then
+        printf '%s' "$count"
+    else
+        printf '?'
+    fi
+}
+
 ui_header() {
     local x="${C_GRAY}○ 未运行${C_RESET}"
     local sb=$x
-    local active=0 xn=0 sn=0 file summary os arch kernel
+    local active=0 xn sn total='?' summary os arch kernel
     local warp=$x socks="${C_GRAY}○ 未配置${C_RESET}"
     ui_title
     local col=$((UI_WIDE * UI_COL))
@@ -191,20 +209,26 @@ ui_header() {
     (( UI_WIDE )) || count_col=24
     if ui_service_active nexus-xray; then x="${C_GREEN}● 运行中${C_RESET}"; active=1; fi
     if ui_service_active nexus-singbox; then sb="${C_GREEN}● 运行中${C_RESET}"; active=$((active+1)); fi
-    for file in "$NEXUS_DIR/links/"*.txt; do
-        [[ -s $file && ! -L $file ]] || continue
-        case ${file##*/} in xray_*) xn=$((xn+1)) ;; singbox_*) sn=$((sn+1)) ;; esac
-    done
+    xn=$(ui_node_count "$NEXUS_DIR/xray/config.json")
+    sn=$(ui_node_count "$NEXUS_DIR/sing-box/config.json")
+    if [[ $xn != '?' && $sn != '?' ]]; then total=$((xn+sn)); fi
     case $active in
         2) summary="${C_GREEN}● 双核运行" ;;
         1) summary="${C_CYAN}● 单核运行" ;;
         0) summary="${C_YELLOW}○ 暂未运行" ;;
     esac
-    printf '   %s%s%*s%s%d 节点%s\n' "$summary" "$C_RESET" "$((count_col - 22))" '' "$C_GRAY" "$((xn+sn))" "$C_RESET"
+    local suffix=' 个节点'
+    local total_suffix=' 节点'
+    if (( UI_WIDTH < 34 )); then
+        count_col=23; suffix=' 个'
+        if (( ${#total} > 2 )); then total_suffix=' 个'; fi
+    fi
+    printf '   %s%s%*s%s%s%s%s\n' "$summary" "$C_RESET" "$((count_col - 22))" '' "$C_GRAY" "$total" "$total_suffix" "$C_RESET"
     if declare -F pu_line >/dev/null; then pu_line "$UI_WIDTH" "$col"; fi
     os=$(sed -nE 's/^PRETTY_NAME="?([^"]*)"?$/\1/p' /etc/os-release 2>/dev/null | sed -E 's/ GNU\/Linux//; s/^Alpine Linux /Alpine /; s/ \([^)]*\)$//; s/ LTS$//')
     arch=$(uname -m); kernel=$(uname -r | cut -d- -f1)
     os=${os:-Linux}; os=${os:0:16}
+    if (( UI_WIDTH > 14 && UI_WIDTH < 30 )); then os=${os:0:UI_WIDTH-14}; fi
     printf '  %s系统          %s' "$C_GRAY" "$os"
     local used=$((14 + ${#os})) part
     for part in "$arch" "Linux ${kernel:0:10}" "${INIT_SYSTEM:-systemd}"; do
@@ -217,8 +241,8 @@ ui_header() {
     ui_rule
     if ui_service_active nexus-warp; then warp="${C_GREEN}● 运行中${C_RESET}"; fi
     if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}● 已配置${C_RESET}"; fi
-    printf '  %s%-12s%s%s%*s%s%d 个节点%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$((count_col - 20))" '' "$C_GRAY" "$xn" "$C_RESET"
-    printf '  %s%-12s%s%s%*s%s%d 个节点%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$((count_col - 20))" '' "$C_GRAY" "$sn" "$C_RESET"
+    printf '  %s%-12s%s%s%*s%s%s%s%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$((count_col - 20))" '' "$C_GRAY" "$xn" "$suffix" "$C_RESET"
+    printf '  %s%-12s%s%s%*s%s%s%s%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$((count_col - 20))" '' "$C_GRAY" "$sn" "$suffix" "$C_RESET"
     printf '  %-12s%s\n' WARP "$warp" SOCKS5 "$socks"
     ui_rule
     printf '\n'

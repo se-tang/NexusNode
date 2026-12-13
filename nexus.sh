@@ -33,13 +33,7 @@ export NON_INTERACTIVE="false"
 
 show_all_links() {
     ui_title '节点链接'
-    if ls "${NEXUS_DIR}/links/"*.txt >/dev/null 2>&1; then
-        for f in "${NEXUS_DIR}/links/"*.txt; do
-            printf "${C_GREEN}• (%s):${C_RESET}\n%s\n\n" "$(basename "$f" .txt)" "$(cat "$f")"
-        done
-    else
-        ui_warn "当前尚未部署任何节点。"
-    fi
+    nx_print_nodes
     ui_rule
 }
 
@@ -110,28 +104,11 @@ upgrade_cores() {
 manage_nodes_menu() {
     while true; do
         ui_title '节点管理'
-        local files=() file_sigs=()
-        if ls "${NEXUS_DIR}/links/"*.txt >/dev/null 2>&1; then
-            local idx=1 cpath csig
-            for f in "${NEXUS_DIR}/links/"*.txt; do
-                files+=("$f")
-                csig=""
-                if nx_parse_link_file "$f" 2>/dev/null; then
-                    [[ "$NX_LINK_KEY" == "xray" ]] && cpath="$NEXUS_DIR/xray/config.json" || cpath="$NEXUS_DIR/sing-box/config.json"
-                    csig=$(nx_signature "$cpath" 2>/dev/null || true)
-                fi
-                file_sigs+=("$csig")
-                printf "  ${C_GREEN}%d.${C_RESET} ${C_BOLD}%s${C_RESET}\n     ${C_CYAN}%s${C_RESET}\n\n" "$idx" "$(basename "$f" .txt)" "$(cat "$f")"
-                ((idx++))
-            done
-        else
-            ui_warn "当前尚未部署任何节点。"
-            echo ""
-        fi
-
+        nx_print_nodes
         ui_rule
         ui_option u '更新代理内核' 'Xray-core / sing-box'
         ui_option d '删除指定节点' '' danger
+        if (( ${#NX_STALE[@]} )); then ui_option c '清理失效链接'; fi
         ui_option x '卸载 Xray-core' '' danger
         ui_option s '卸载 sing-box' '' danger
         ui_info '仅清理本机已登记的资源。'
@@ -142,29 +119,35 @@ manage_nodes_menu() {
                 install_base_deps && upgrade_cores all
                 ui_pause
                 ;;
-            d|D)
-                if [[ ${#files[@]} -eq 0 ]]; then
-                    ui_warn "没有可删除的节点。"
-                    sleep 1
-                    continue
+            d|D|c|C)
+                local del_idx index target_file expected='' count=${#NX_NAMES[@]} prompt='输入要删除的节点编号'
+                if [[ ${act,,} == c ]]; then
+                    count=${#NX_STALE[@]}; prompt='输入要清理的失效链接编号'
+                    for index in "${!NX_STALE[@]}"; do printf '  %d. %s\n' "$((index+1))" "${NX_STALE[index]##*/}"; done
                 fi
-                local del_idx
-                ui_ask "输入要删除的节点编号 [1-${#files[@]}]" "1" del_idx
-                if [[ "$del_idx" =~ ^[0-9]+$ ]] && (( del_idx >= 1 && del_idx <= ${#files[@]} )); then
-                    local target_file="${files[$((del_idx - 1))]}"
-                    nx_delete_node "$target_file" "${file_sigs[$((del_idx - 1))]}"
+                if (( count == 0 )); then ui_warn '没有可操作的记录。'; ui_pause; continue; fi
+                while true; do
+                    ui_ask "$prompt [1-$count，0 返回]" '0' del_idx
+                    [[ $del_idx == 0 ]] && continue 2
+                    if index=$(ui_menu_index "$del_idx" "$count"); then break; fi
+                    ui_warn "编号无效，请输入 1 到 $count 之间的数字。"
+                done
+                if [[ ${act,,} == c ]]; then
+                    target_file=${NX_STALE[index]}
                 else
-                    ui_warn "编号无效。"
+                    target_file=${NX_LINKS[index]}; expected=${NX_SIGS[index]}
+                    if [[ -z $target_file ]]; then
+                        ui_warn '无法用分享链接核实此节点，请先检查配置和链接。'; ui_pause; continue
+                    fi
                 fi
-                sleep 1
+                if nx_delete_node "$target_file" "$expected" "${act,,}"; then sleep 1; else ui_pause; fi
                 ;;
-            x|X)
-                nx_confirm '卸载 Xray-core 和所属节点？' && uninstall_core xray
-                sleep 1
-                ;;
-            s|S)
-                nx_confirm '卸载 sing-box 和所属节点？' && uninstall_core singbox
-                sleep 1
+            x|X|s|S)
+                local key=xray label=Xray-core
+                if [[ ${act,,} == s ]]; then key=singbox; label=sing-box; fi
+                if nx_confirm "卸载 $label 和所属节点？"; then
+                    if uninstall_core "$key"; then sleep 1; else ui_pause; fi
+                fi
                 ;;
             0)
                 return
@@ -201,7 +184,8 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   --sni <域名>                       指定伪装 SNI 或自有域名
   --sni-mode <auto|edu|neighbor>     SNI 优选策略: auto(同段+机构) | edu(仅扫高校/科研/公共机构)
   --sni-region <地区>                机构优选地区: auto|hk|jp|sg|tw|kr|us|eu|au|global|all
-  --hop <起始:结束>                  指定 Hysteria 2 UDP 端口跳跃范围 (如 30000:40000)
+  --replace                          确认覆盖 --port 对应的已有节点
+  --hop <起始:结束|off>              Hy2 新建默认关闭，重装默认保留原设置
 EOF
 }
 
@@ -215,7 +199,7 @@ handle_cli_args() {
             export NON_INTERACTIVE="true"
             local core="${1:-}"
             shift || true
-            local mode="" port="" sni="" hop="" sni_mode="" sni_region=""
+            local mode="" port="" sni="" hop="" sni_mode="" sni_region="" policy=create
 
             if [[ "$core" == "xray" ]]; then
                 mode="vision"
@@ -242,7 +226,6 @@ handle_cli_args() {
             elif [[ "$core" == "hy2" || "$core" == "hysteria2" ]]; then
                 core="singbox"
                 mode="hy2"
-                hop="30000:40000"
             else
                 ui_err "未知核心或协议: ${core} (可选: xray | singbox | hy2)"
                 return 1
@@ -250,6 +233,7 @@ handle_cli_args() {
 
             while [[ $# -gt 0 ]]; do
                 case "$1" in
+                    --replace) policy=replace; shift ;;
                     --port|--sni|--sni-mode|--sni-region|--hop)
                         if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
                             ui_err "选项 ${1} 缺少有效参数值。"
@@ -271,6 +255,9 @@ handle_cli_args() {
                 esac
             done
 
+            if [[ $policy == replace && -z $port ]]; then
+                ui_err '请用 --port 指定要覆盖的节点端口。'; return 1
+            fi
             if [[ -n "$port" ]]; then
                 if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
                     ui_err "无效 --port: ${port} (须为 1-65535 十进制整数)"
@@ -303,9 +290,9 @@ handle_cli_args() {
 
             install_base_deps || return 1
             if [[ "$core" == "xray" ]]; then
-                deploy_xray_node "$mode" "$port" "$sni"
+                deploy_xray_node "$mode" "$port" "$sni" "$policy"
             else
-                deploy_singbox_node "$mode" "$port" "$hop" "$sni"
+                deploy_singbox_node "$mode" "$port" "$hop" "$sni" "$policy"
             fi
             ;;
         warp)
@@ -465,7 +452,10 @@ main_tui() {
             2) tui_singbox_menu ;;
             3) tui_ops_menu ;;
             4) manage_nodes_menu ;;
-            5) pu_finish; if nx_confirm '卸载本次安装的服务、节点和配置？'; then uninstall_all; exit $?; fi ;;
+            5) pu_finish
+               if nx_confirm '卸载本次安装的服务、节点和配置？'; then
+                   if uninstall_all; then exit 0; else ui_pause; fi
+               fi ;;
             0) exit 0 ;;
             *) ui_warn "无效选项" ; sleep 1 ;;
         esac

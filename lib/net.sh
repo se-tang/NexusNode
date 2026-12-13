@@ -103,20 +103,83 @@ is_port_in_use() {
     grep -qE "[:.]${port}[[:space:]]" <<< "$out"
 }
 
+# A stopped inbound still reserves its port. Same return codes as is_port_in_use.
+nx_probe_auto_port() {
+    local port=$1 cfg field rc=0
+    is_port_in_use "$port" || rc=$?
+    (( rc == 1 )) || return "$rc"
+    for field in port listen_port; do
+        if [[ $field == port ]]; then cfg="$NEXUS_DIR/xray/config.json"; else cfg="$NEXUS_DIR/sing-box/config.json"; fi
+        [[ -e $cfg || -L $cfg ]] || continue
+        [[ -f $cfg && ! -L $cfg ]] || return 2
+        rc=0
+        jq -e --arg k "$field" --arg p "$port" '
+            if (.inbounds | type) != "array" then error("invalid inbounds")
+            else any(.inbounds[]; (.[$k] | tostring) == $p) end' "$cfg" >/dev/null 2>&1 || rc=$?
+        case $rc in 0) return 0 ;; 1) continue ;; *) return 2 ;; esac
+    done
+    return 1
+}
+
+# Recheck under the commit lock after prompts and downloads have finished.
+nx_recheck_auto_port() {
+    local rc=0
+    nx_probe_auto_port "$1" || rc=$?
+    (( rc == 1 )) && return 0
+    ui_err "自动选择的端口 $1 已被占用或无法核实，请重新部署。"
+    return 1
+}
+
+# Capture the exact config shown before confirmation. Compare again under the write lock.
+nx_deploy_snapshot() {
+    if [[ ! -e $1 && ! -L $1 ]]; then printf absent; return; fi
+    nx_owned "$1" && nx_signature "$1"
+}
+
+nx_check_deploy_snapshot() {
+    local current
+    [[ -n ${2:-} ]] || return 0
+    if ! current=$(nx_deploy_snapshot "$1") || [[ $current != "$2" ]]; then
+        ui_warn '操作期间节点配置已变化，已取消部署，请重新选择。'
+        return 1
+    fi
+}
+
+# Updates the caller's local deploy_snapshot, including for a currently free port.
+nx_confirm_port() {
+    local cfg=$1 field=$2 port=$3 mode=$4 policy=$5 previous
+    deploy_snapshot=$(nx_deploy_snapshot "$cfg") || { ui_warn "无法确认配置归属  $cfg"; return 1; }
+    [[ $deploy_snapshot != absent ]] || return 0
+    previous=$(jq -r --arg k "$field" --argjson p "$port" '
+        [.inbounds[] | select(.[$k] == $p)] |
+        if length > 1 then error("duplicate port") elif length == 0 then ""
+        else (.[0].tag | select(type == "string" and length > 0)) // "旧版节点" end' "$cfg" 2>/dev/null) || {
+        ui_err "无法识别端口 $port 对应的节点，请检查 $cfg"; return 1
+    }
+    [[ -n $previous ]] || return 0
+    ui_warn "端口 $port 已配置 $previous。重装为 $mode 后，原分享链接将失效。"
+    if [[ $NON_INTERACTIVE != true ]]; then
+        nx_confirm '确认覆盖该节点？' || { ui_info '已取消，原节点保持不变。'; return 1; }
+    elif [[ $policy != replace ]]; then
+        ui_err '请更换端口，或加 --replace 确认覆盖。'
+        return 1
+    fi
+}
+
 random_high_port() {
     local port attempts=0 rc
     while (( attempts < 50 )); do
         port=$(( RANDOM % 50000 + 10000 ))
         rc=0
-        is_port_in_use "$port" || rc=$?
+        nx_probe_auto_port "$port" || rc=$?
         if (( rc == 1 )); then
             printf '%s\n' "$port"
             return 0
         elif (( rc == 2 )); then
-            ui_err "端口探测工具不可用，无法确认空闲端口。" >&2
+            ui_err "无法读取监听状态或节点配置，无法确认空闲端口。" >&2
             return 1
         fi
-        ((attempts++))
+        ((++attempts))
     done
     ui_err "无法找到可用高位端口。" >&2
     return 1
@@ -149,7 +212,7 @@ get_cf_https_port() {
     local p rc
     for p in 443 8443 2053 2083 2087 2096; do
         rc=0
-        is_port_in_use "$p" || rc=$?
+        nx_probe_auto_port "$p" || rc=$?
         if (( rc == 1 )); then
             printf '%s\n' "$p"
             return 0

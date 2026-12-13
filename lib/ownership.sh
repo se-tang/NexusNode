@@ -195,6 +195,73 @@ nx_verify_node_link() {
     esac
 }
 
+# One inventory for the panel, link output and outbound picker. A link is
+# optional metadata for an inbound, never evidence that the inbound exists.
+nx_inbounds() {
+    local cfg=$1
+    shift
+    [[ -f $cfg && ! -L $cfg ]] && nx_owned "$cfg" &&
+        jq -er "$@" "$cfg" 2>/dev/null
+}
+
+nx_node_inventory() {
+    local key cfg field rows port tag f sig idx rc label
+    local -A linked=()
+    NX_NAMES=() NX_LINKS=() NX_SIGS=() NX_TAGS=() NX_STALE=() NX_LIST_ERRORS=0
+    for key in singbox xray; do
+        if [[ $key == xray ]]; then cfg="$NEXUS_DIR/xray/config.json"; field=port
+        else cfg="$NEXUS_DIR/sing-box/config.json"; field=listen_port; fi
+        [[ -e $cfg || -L $cfg ]] || continue
+        if ! sig=$(nx_signature "$cfg" 2>/dev/null) || ! rows=$(nx_inbounds "$cfg" --arg k "$field" '
+            .inbounds | select(type == "array") | map(
+                [(.[$k] // "?" | tostring), (.tag // "" | tostring)] | @tsv) | join("\n")'); then
+            ui_warn "无法读取受管配置，请检查 $cfg"
+            NX_LIST_ERRORS=1
+            continue
+        fi
+        [[ -n $rows ]] || continue
+        while IFS=$'\t' read -r port tag; do
+            label="${key}_端口_${port}"
+            if [[ $tag =~ ^(xray|sb)-([a-z0-9-]+)-([0-9]+)$ && ${BASH_REMATCH[3]} == "$port" ]]; then
+                label="${key}_${BASH_REMATCH[2]}_${port}"
+            fi
+            idx=${#NX_NAMES[@]}
+            NX_NAMES+=("$label"); NX_SIGS+=("$sig"); NX_LINKS+=(''); NX_TAGS+=('')
+            if [[ $port =~ ^[1-9][0-9]{0,4}$ ]]; then linked["$key:$port"]=$idx; fi
+            if [[ ( $key == xray && $tag == xray-* ) || ( $key == singbox && $tag == sb-* ) ]]; then
+                NX_TAGS[idx]=$tag
+            fi
+        done <<< "$rows"
+    done
+    for f in "$NEXUS_DIR"/links/*.txt; do
+        [[ -e $f || -L $f ]] || continue
+        rc=0; nx_verify_node_link "$f" || rc=$?
+        if (( rc == 2 )); then NX_STALE+=("$f"); continue; fi
+        if (( rc != 0 )) || [[ ! -s $f ]]; then NX_LIST_ERRORS=1; continue; fi
+        idx=${linked["$NX_LINK_KEY:$NX_LINK_PORT"]:-}
+        [[ -n $idx ]] || continue
+        NX_LINKS[idx]=$f
+        label=${f##*/}; NX_NAMES[idx]=${label%.txt}
+    done
+}
+
+nx_print_nodes() {
+    local i f
+    nx_node_inventory
+    if (( ! ${#NX_NAMES[@]} && ! NX_LIST_ERRORS )); then ui_info '当前尚未部署任何节点。'; fi
+    for i in "${!NX_NAMES[@]}"; do
+        printf '  %s%d.%s %s%s%s\n' "$C_GREEN" "$((i+1))" "$C_RESET" "$C_BOLD" "${NX_NAMES[i]}" "$C_RESET"
+        f=${NX_LINKS[i]}
+        if [[ -n $f ]] && nx_owned "$f"; then
+            printf '     %s%s%s\n\n' "$C_CYAN" "$(<"$f")" "$C_RESET"
+        else
+            ui_warn '节点已配置，分享链接缺失或无法核实。'
+        fi
+    done
+    if (( NX_LIST_ERRORS )); then ui_warn '部分记录无法核实，已隐藏对应链接。'; fi
+    if (( ${#NX_STALE[@]} )); then ui_warn "已隐藏 ${#NX_STALE[@]} 条失效链接。"; fi
+}
+
 nx_owned() {
     local receipt sig
     receipt=$(nx_receipt "$1") && [[ -f $receipt && ! -L $receipt ]] &&
@@ -349,7 +416,7 @@ nx_check_service() {
                 if nx_pid_matches "$pid" "$svc"; then
                     :
                 elif [[ ! -d $NX_RUN/openrc && $pid =~ ^[1-9][0-9]+$ && ! -e /proc/$pid ]]; then
-                    rm -f "$file" || return 1
+                    if [[ $mode != check ]]; then rm -f "$file" || return 1; fi
                 else
                     return 1
                 fi
@@ -434,6 +501,33 @@ nx_restore_file() {
         rm -f -- "$receipt" || return 1
     fi
     [[ ! -e $file ]] || nx_owned "$file"
+}
+
+# Publish a validated download as one batch, including its ownership records.
+nx_install_download() {
+    local work=$1 file failed=0
+    local -a changed=()
+    shift
+    for file in "$@"; do
+        nx_snapshot_file "$NEXUS_BIN/$file" "$work/$file" || { rm -rf -- "$work"; return 1; }
+    done
+    for file in "$@"; do
+        if mv -f -- "$work/new/$file" "$NEXUS_BIN/$file"; then
+            changed+=("$file")
+            nx_record "$NEXUS_BIN/$file" && continue
+        fi
+        for file in "${changed[@]}"; do
+            nx_restore_file "$NEXUS_BIN/$file" "$work/$file" || failed=1
+        done
+        if (( failed )); then
+            ui_err "内核安装回退不完整，已保留恢复文件  $work"
+        else
+            rm -rf -- "$work"
+            ui_err '内核安装失败，已恢复安装前的文件。'
+        fi
+        return 1
+    done
+    rm -rf -- "$work"
 }
 
 nx_save_link() {

@@ -33,23 +33,7 @@ ensure_xray_binary() {
         ui_err "下载的 Xray-core 或 Geo 文件不完整，已中止安装。"
         return 1
     fi
-    local -a installed=()
-    local ok=1
-    for file in xray geoip.dat geosite.dat; do
-        if mv -f "${work}/new/${file}" "${NEXUS_BIN}/${file}" && nx_record "${NEXUS_BIN}/${file}"; then
-            installed+=("$file")
-        else
-            ok=0
-            break
-        fi
-    done
-    rm -rf -- "$work"
-    if (( ! ok )); then
-        for file in "${installed[@]}"; do
-            nx_remove "${NEXUS_BIN}/${file}" 2>/dev/null || rm -f -- "${NEXUS_BIN}/${file}"
-        done
-        return 1
-    fi
+    nx_install_download "$work" xray geoip.dat geosite.dat
 }
 
 upgrade_xray_binary() {
@@ -381,6 +365,8 @@ deploy_xray_transaction() {
     local inbound_json=$1 port=$2 mode=$3 link_text=$4 work rc=0 SOCKS_IGNORE=0
     local cfg="$NEXUS_DIR/xray/config.json"
     [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 && $mode =~ ^[a-z0-9-]+$ ]] || return 1
+    if [[ ${5:-0} == 1 ]]; then nx_recheck_auto_port "$port" || return 1; fi
+    nx_check_deploy_snapshot "$cfg" "${6:-}" || return 1
     nx_available "$cfg" && nx_plan_node_routes "$cfg" port "$port" "xray-$mode-$port" || return 1
     work=$(umask 077 && mktemp -d "$NEXUS_DIR/xray/.tx.XXXXXX") || return 1
     if upsert_xray_inbound "$inbound_json" "$port" "$work/cand_config.json"; then
@@ -412,6 +398,8 @@ deploy_xray_node() {
     local port="${2:-}"
     local sni="${3:-}"
 
+    local auto_port=0 def_port='' deploy_snapshot='' policy=${4:-replace}
+    local TLS_DOMAIN='' DOMAIN_IS_CF=0 TLS_CERT_FILE='' TLS_KEY_FILE='' TLS_INSECURE=0
     nx_with_lock true || return 1
     nx_guard_service nexus-xray new && nx_available "$NEXUS_DIR/xray/config.json" || return 1
     nx_with_lock ensure_xray_binary || return 1
@@ -435,47 +423,28 @@ deploy_xray_node() {
             DOMAIN_IS_CF=0
             check_domain_direct_status "$TLS_DOMAIN" "$pub_ip" || DOMAIN_IS_CF=$?
         fi
+    fi
 
-        if [[ -z "$port" ]]; then
-            local def_port
-            if [[ "$mode" != "tcp-tls" && "${DOMAIN_IS_CF:-0}" -eq 1 ]]; then
-                def_port=$(get_cf_https_port) || return 1
-                [[ -n $def_port ]] || return 1
-                if [[ "$NON_INTERACTIVE" == "true" ]]; then
-                    port="$def_port"
-                else
-                    ui_ask "监听端口 (CF 端口)" "$def_port" port
-                    port="$(get_valid_port "$port")" || return 1
-                fi
-            else
-                def_port=$(random_high_port) || return 1
-                if [[ "$NON_INTERACTIVE" == "true" ]]; then
-                    port="$def_port"
-                else
-                    ui_ask "监听端口" "$def_port" port "随机"
-                    port="$(get_valid_port "$port")" || return 1
-                fi
-            fi
+    if [[ -z $port ]]; then
+        if [[ $mode != tcp-tls && $DOMAIN_IS_CF == 1 ]]; then
+            def_port=$(get_cf_https_port) || return 1
+            if [[ $NON_INTERACTIVE != true ]]; then ui_ask '监听端口 (CF 端口)' "$def_port" port; fi
         else
-            port="$(get_valid_port "$port")" || return 1
+            def_port=$(random_high_port) || return 1
+            if [[ $NON_INTERACTIVE != true ]]; then ui_ask '监听端口' "$def_port" port '随机'; fi
         fi
+        port=${port:-$def_port}
+    fi
+    if [[ -n $def_port && $port == "$def_port" ]]; then
+        auto_port=1
+    else
+        port=$(get_valid_port "$port") || return 1
+        nx_confirm_port "$NEXUS_DIR/xray/config.json" port "$port" "$mode" "$policy" || return 1
+    fi
 
+    if [[ -n $TLS_DOMAIN ]]; then
         prompt_cert_for_domain "${NEXUS_DIR}/xray/certs" "$TLS_DOMAIN" "$DOMAIN_IS_CF" || return 1
     else
-        # Reality protocols (vision, xhttp)
-        if [[ -z "$port" ]]; then
-            local def_port
-            def_port=$(random_high_port) || return 1
-            if [[ "$NON_INTERACTIVE" == "true" ]]; then
-                port="$def_port"
-            else
-                ui_ask "监听端口" "$def_port" port "随机"
-                port="$(get_valid_port "$port")" || return 1
-            fi
-        else
-            port="$(get_valid_port "$port")" || return 1
-        fi
-
         if [[ -z "$sni" ]]; then
             prompt_camouflage_sni sni 1
         else
@@ -714,6 +683,6 @@ EOF
             ;;
     esac
 
-    nx_with_lock deploy_xray_transaction "$inbound_json" "$port" "$mode" "$share_link" || return 1
+    nx_with_lock deploy_xray_transaction "$inbound_json" "$port" "$mode" "$share_link" "$auto_port" "$deploy_snapshot" || return 1
     ui_node_card "$title" "${TLS_DOMAIN:-$pub_ip}" "$port" "$extra" "$share_link"
 }

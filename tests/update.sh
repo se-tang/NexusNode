@@ -33,14 +33,15 @@ source "$NX_APP/lib/update.sh"
     NEXUS_DIR=$root/empty
     PU_AVAILABLE=1 PU_STATUS='可更新至 v12.34.56'
     render=ui_header
-    for COLUMNS in 40 64 80; do
+    for COLUMNS in 32 40 64 80; do
         for PANEL_VERSION in 2.0 1.5.0 12.34.56; do
             "$render" > "$root/layout"
             sed -E 's/\x1b\[[0-9;]*m//g' "$root/layout" > "$root/plain"
             title=$(sed -n '2p' "$root/plain")
             version=$(sed -n '3p' "$root/plain")
             [[ $title == *'○ 暂未运行'* ]]
-            [[ $version == *'↑ '* && $version == *'[U]'* ]]
+            [[ $version == *'↑ '* ]]
+            grep -Fq '[U]' "$root/plain"
             [[ $(printf %s "${title%%○*}" | wc -L) == "$(printf %s "${version%%↑*}" | wc -L)" ]]
             (( $(wc -L < "$root/plain") <= COLUMNS ))
         done
@@ -118,6 +119,21 @@ pu_check normal
 pu_menu <<< 0 > "$root/fresh"
 grep -q '立即更新' "$root/fresh"
 [[ $PU_NEXT == 12 && $PU_AVAILABLE == 1 && $PU_STATUS == 有新修订* ]]
+# A transient outage keeps the verified update, with no extension of its TTL.
+offline=1
+old_time=$(stat -c %Y "$PU_DIR/stable")
+pu_menu <<< 0 > "$root/offline-update"
+[[ $PU_CACHED_RESULT == 1 && $PU_AVAILABLE == 1 && $PU_NEXT == 12 ]]
+[[ $(stat -c %Y "$PU_DIR/stable") == "$old_time" ]]
+grep -q '本次刷新失败' "$root/offline-update"; grep -q '立即更新' "$root/offline-update"
+( pu_apply() { touch "$root/unexpected-auto"; return 1; }; pu_install auto )
+[[ ! -e $root/unexpected-auto ]]
+touch -d '7 hours ago' "$PU_DIR/stable"
+pu_menu <<< 0 > "$root/expired"
+[[ $PU_AVAILABLE == 0 && $PU_CACHED_RESULT == 0 && $PU_STATUS == 检查失败 ]]
+offline=0
+pu_menu <<< 0 >/dev/null
+[[ $PU_AVAILABLE == 1 && $PU_CACHED_RESULT == 0 ]]
 if [[ -z $pub ]]; then
     [[ -z $PU_NOTE && $PU_HASH =~ ^0{64}$ ]]
     # A different release with the same all-zero bundle hash cannot be installed.

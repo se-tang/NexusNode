@@ -39,11 +39,7 @@ ensure_singbox_binary() {
         ui_err "下载的 sing-box 无法运行，已保留原有文件。"
         return 1
     fi
-    if ! mv -f "${work}/new/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "$NEXUS_BIN/sing-box"; then
-        rm -rf -- "$work"
-        return 1
-    fi
-    rm -rf -- "$work"
+    nx_install_download "$work" sing-box
 }
 
 upgrade_singbox_binary() {
@@ -318,6 +314,8 @@ deploy_singbox_transaction() {
     local cfg="${NEXUS_DIR}/sing-box/config.json"
     local SOCKS_IGNORE=0 work rc=0
     [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 && $mode =~ ^[a-z0-9-]+$ ]] || return 1
+    if [[ ${9:-0} == 1 ]]; then nx_recheck_auto_port "$port" || return 1; fi
+    nx_check_deploy_snapshot "$cfg" "${10:-}" && nx_check_deploy_snapshot "$NX_STATE/hop-$port" "${11:-}" || return 1
     nx_available "$cfg" && nx_plan_node_routes "$cfg" listen_port "$port" "sb-$mode-$port" || return 1
     if [[ -n "$cert_dir" ]]; then
         nx_available "$cert_dir/cert.pem" && nx_available "$cert_dir/key.pem" || return 1
@@ -403,6 +401,13 @@ build_mixed_inbound_json() {
         '{type:"mixed",tag:$tag,listen:"::",listen_port:$port,users:[{username:$u,password:$p}]}'
 }
 
+# Removing the last inbound may have trimmed both directories in this session.
+nx_prepare_singbox_deploy() {
+    nx_guard_service nexus-singbox new && nx_available "$NEXUS_DIR/sing-box/config.json" &&
+        nx_directory "$NEXUS_DIR/sing-box" && nx_directory "$NEXUS_DIR/sing-box/certs" &&
+        ensure_singbox_binary
+}
+
 # Usage: deploy_singbox_node [reality|hy2|tuic|anytls|ss2022|mixed] [port] [hop_range] [sni]
 deploy_singbox_node() (
     # Scope signal/EOF handling to this deployment, never the parent menu.
@@ -416,9 +421,8 @@ deploy_singbox_node() (
     local hop_range="${3:-}"
     local sni="${4:-}"
 
-    nx_with_lock true || return 1
-    nx_guard_service nexus-singbox new && nx_available "$NEXUS_DIR/sing-box/config.json" || return 1
-    nx_with_lock ensure_singbox_binary || return 1
+    local auto_port=0 def_port='' deploy_snapshot='' hop_snapshot='' policy=${5:-replace}
+    nx_with_lock nx_prepare_singbox_deploy || return 1
 
     local pub_ip url_ip
     pub_ip=$(get_public_ip)
@@ -429,7 +433,6 @@ deploy_singbox_node() (
     url_ip=$(format_ip_for_url "$pub_ip")
 
     if [[ -z "$port" ]]; then
-        local def_port
         def_port=$(random_high_port) || return 1
         if [[ "$NON_INTERACTIVE" == "true" ]]; then
             port="$def_port"
@@ -441,6 +444,12 @@ deploy_singbox_node() (
         port="$(get_valid_port "$port")" || return 1
     fi
 
+    if [[ -n $def_port && $port == "$def_port" ]]; then
+        auto_port=1
+    else
+        nx_confirm_port "$NEXUS_DIR/sing-box/config.json" listen_port "$port" "$mode" "$policy" || return 1
+    fi
+    hop_snapshot=$(nx_deploy_snapshot "$NX_STATE/hop-$port") || { ui_err "端口 $port 的跳跃记录异常，已取消部署。"; return 1; }
     local cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"
     local tx_cert_dir="" proto_csv="tcp" eff_hop=""
     local tag="sb-${mode}-${port}"
@@ -500,6 +509,28 @@ EOF
             share_link="vless://${uuid}@${url_ip}:${port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}&type=tcp&flow=xtls-rprx-vision#Nexus-SB-Reality-${pub_ip}"
             ;;
         hy2)
+            local hop_default=30000:40000 backend start end
+            if [[ $hop_snapshot != absent ]]; then
+                read -r backend start end < "$NX_STATE/hop-$port" &&
+                    [[ $backend =~ ^(nft|iptables)$ && $start =~ ^[1-9][0-9]{0,4}$ && $end =~ ^[1-9][0-9]{0,4}$ ]] || {
+                    ui_err "无法读取端口 $port 的原跳跃范围。"; return 1
+                }
+                hop_default="$start:$end"
+                if [[ -z $hop_range ]]; then
+                    hop_range=$hop_default
+                    ui_info "当前端口跳跃范围 $hop_default，未指定新范围时保留。"
+                elif [[ $hop_range != "$hop_default" ]]; then
+                    ui_info "端口跳跃设置将从 $hop_default 改为 $hop_range。"
+                fi
+            elif [[ $NON_INTERACTIVE != true ]]; then
+                if [[ -n $deploy_snapshot && $deploy_snapshot != absent ]] &&
+                   jq -e --argjson p "$port" 'any(.inbounds[]; .listen_port == $p and .type == "hysteria2")' "$NEXUS_DIR/sing-box/config.json" >/dev/null; then
+                    hop_default=off
+                elif ! nx_check_hop_overlap "$port" 30000 40000 >/dev/null; then
+                    hop_default=off
+                    ui_info '默认跳跃范围已被其他节点使用，本次默认关闭，可另填不重叠的范围。'
+                fi
+            fi
             stage_cert=$(umask 077 && mktemp -d "${NX_STATE}/sbcert.XXXXXX") || return 1
             stage_self_signed_tls "$stage_cert" "$cert_dir" "$sni" "$pub_ip" || return 1
             tx_cert_dir="$cert_dir"
@@ -507,7 +538,16 @@ EOF
             local use_obfs="N" obfs_block="" obfs_query="" obfs_info="关闭"
             if [[ "$NON_INTERACTIVE" != "true" ]]; then
                 ui_ask "是否开启 Salamander 混淆 (仅在 UDP 被限速时开启, y/N)" "N" use_obfs
-                ui_ask "UDP 端口跳跃范围 (回车默认 30000:40000，输入 off 关闭，或起始:结束)" "30000:40000" hop_range
+                while true; do
+                    ui_ask 'UDP 端口跳跃 (起始:结束，off 关闭)' "$hop_default" hop_range
+                    case ${hop_range,,} in off|none|disable|0) break ;; esac
+                    if [[ $hop_range =~ ^([1-9][0-9]{0,4}):([1-9][0-9]{0,4})$ ]] &&
+                       (( BASH_REMATCH[1] <= BASH_REMATCH[2] && BASH_REMATCH[2] <= 65535 )); then
+                        if nx_check_hop_overlap "$port" "${hop_range%:*}" "${hop_range#*:}"; then break; fi
+                    else
+                        ui_warn '请输入有效端口范围，如 30000:40000，或输入 off。'
+                    fi
+                done
             fi
             case "${hop_range,,}" in
                 off|none|disable|0) eff_hop="" ;;
@@ -660,7 +700,7 @@ EOF
     # Finish the short locked commit or rollback before accepting cancellation.
     trap ':' INT TERM HUP
     local tx_rc=0
-    nx_with_lock deploy_singbox_transaction "$inbound_json" "$port" "$mode" "$share_link" "$proto_csv" "$tx_cert_dir" "$stage_cert" "$eff_hop" || tx_rc=$?
+    nx_with_lock deploy_singbox_transaction "$inbound_json" "$port" "$mode" "$share_link" "$proto_csv" "$tx_cert_dir" "$stage_cert" "$eff_hop" "$auto_port" "$deploy_snapshot" "$hop_snapshot" || tx_rc=$?
     (( tx_rc == 0 )) || return "$tx_rc"
     ui_node_card "$title" "$pub_ip" "$port" "$extra" "$share_link"
 )

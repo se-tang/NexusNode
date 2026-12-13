@@ -73,3 +73,27 @@ EOF
     chmod +x "$SINGBOX_BIN"
     nx_record "$SINGBOX_BIN"
 }
+
+# Managed directories are created by the product so last-node cleanup can trim them.
+setup_managed_case() {
+    source_all
+    setup_env "$root/$1"
+    NEXUS_DIR="$root/$1/etc/managed"
+    SOCKS_CONF="$NEXUS_DIR/socks_outbound.conf"
+    XRAY_CFG="$NEXUS_DIR/xray/config.json"
+    SINGBOX_CFG="$NEXUS_DIR/sing-box/config.json"
+    nx_init; nx_prepare_dirs
+    if [[ ${2:-} != empty ]]; then make_mock_xray; make_mock_singbox; fi
+    get_public_ip() { echo 192.0.2.1; }
+    curl() { return 97; }; wget() { return 97; }
+    is_warp_active() { return 1; }; ss() { :; }; nft() { :; }
+    open_firewall_port() { :; }; ensure_nexus_user() { :; }
+    nx_background() { echo "$*" >> "$NX_RUN/actions"; }
+    run_step() { return 97; }; nx_confirm() { :; }
+    ui_service_active() { return 1; }
+    ui_node_card() { echo "$2 $3" >> "$NX_RUN/cards"; }
+    check_domain_direct_status() { return 1; }
+    prompt_cert_for_domain() { TLS_CERT_FILE="$1/$2/cert.pem"; TLS_KEY_FILE="$1/$2/key.pem"; TLS_INSECURE=0; }
+    slink="$NEXUS_DIR/links/singbox_hy2_12345.txt"
+    certdir="$NEXUS_DIR/sing-box/certs/12345"
+}

@@ -465,13 +465,12 @@ configure_socks_outbound() {
 
     local scope="$scope_arg"
     if [[ -z "$scope" ]]; then
-        local files=() idx=1
-        if ls "${NEXUS_DIR}/links/"*.txt >/dev/null 2>&1; then
+        local idx
+        nx_node_inventory
+        if (( ${#NX_NAMES[@]} )); then
             printf "\n  ${C_BOLD}[选择应用出口的节点]${C_RESET}\n"
-            for f in "${NEXUS_DIR}/links/"*.txt; do
-                files+=("$f")
-                printf "  ${C_GREEN}%d.${C_RESET} %s\n" "$idx" "$(basename "$f" .txt)"
-                ((idx++))
+            for idx in "${!NX_NAMES[@]}"; do
+                printf "  ${C_GREEN}%d.${C_RESET} %s\n" "$((idx+1))" "${NX_NAMES[idx]}"
             done
         fi
         printf "  ${C_GRAY}直接回车 = 全部节点 (含以后新建) · 也可输入 xray / singbox${C_RESET}\n"
@@ -481,13 +480,12 @@ configure_socks_outbound() {
             scope="all"
         elif [[ "$pick" == "xray" || "$pick" == "singbox" ]]; then
             scope="$pick"
-        elif [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#files[@]} )); then
-            local picked="${files[$((pick - 1))]}"
-            if ! nx_verify_node_link "$picked"; then
-                ui_err "所选节点链接无效或与当前配置不匹配，已取消操作。"
+        elif idx=$(ui_menu_index "$pick" "${#NX_NAMES[@]}"); then
+            scope=${NX_TAGS[idx]}
+            if [[ -z $scope ]] || ! _nx_validate_cli_scope_exists "$scope"; then
+                ui_err '无法确认该节点的唯一标识，请刷新列表后重试。'
                 return 1
             fi
-            scope="$NX_LINK_TAG"
         else
             ui_err "无效编号。"
             return 1
@@ -507,6 +505,7 @@ configure_socks_outbound() {
 
 _commit_socks_outbound() {
     local host="$1" port="$2" user="$3" pass="$4" scope="$5"
+    _nx_validate_cli_scope_exists "$scope" || { ui_err "所选节点已变化，请重新选择。"; return 1; }
     nx_available "$SOCKS_CONF" || return 1
     local work tmp_conf
     work=$(umask 077 && mktemp -d "${SOCKS_CONF}.tx.XXXXXX") || return 1

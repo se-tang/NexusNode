@@ -104,6 +104,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 | 网络调优 | `nx tune` |
 | 更新内核 | `nx upgrade` / `nx upgrade geo` |
 
+同一内核重装已有节点时，请用 `--port` 指定端口并加 `--replace` 确认覆盖。原分享链接会失效。Hy2 重装默认保留原跳跃设置，传入 `--hop off` 可关闭。
+
 运行 `nx --help` 查看完整参数。
 
 </details>

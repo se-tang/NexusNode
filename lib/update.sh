@@ -6,7 +6,7 @@ PANEL_KEY=''
 PU_PROJECT=NexusNode
 PU_URL="https://raw.githubusercontent.com/se-tang/$PU_PROJECT/panel-stable"
 PU_STATUS=未检查 PU_AUTO=off PU_PID='' PU_WHEN=尚未检查 PU_NEW='' PU_NOTE='' PU_NEXT=0
-PU_DIR='' PU_AVAILABLE=0 PU_ACTIVE=0 PU_COLOR='' PU_ID=''
+PU_DIR='' PU_CACHED_RESULT=0 PU_AVAILABLE=0 PU_ACTIVE=0 PU_COLOR='' PU_ID=''
 
 # A private, installation-specific directory keeps cache and preferences out of backups.
 pu_init() {
@@ -94,9 +94,19 @@ pu_cached() {
 }
 
 pu_result() {
-    PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_STATUS=检查失败 PU_NEW='' PU_NOTE='' PU_NEXT=0
+    PU_CACHED_RESULT=0 PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_STATUS=检查失败 PU_NEW='' PU_NOTE='' PU_NEXT=0
     case $1 in
-        1) return 0 ;;
+        1) # A network failure may reuse a verified, unexpired manifest for manual updates.
+           if pu_cached && pu_verify "$PU_DIR/stable" && pu_owned; then
+               PU_CACHED_RESULT=1
+               if (( PU_NEXT > PANEL_REV )) && [[ $(printf '%s\n' "$PANEL_VERSION" "$PU_NEW" | sort -V | head -1) == "$PANEL_VERSION" ]] &&
+                  { (( PANEL_REV != 0 )) || [[ $(pu_digest) != "$PU_SOURCE" ]]; }; then
+                   PU_AVAILABLE=1 PU_STATUS=发现新版（缓存）
+               fi
+           else
+               PU_NEW='' PU_NOTE='' PU_NEXT=0
+           fi
+           return 0 ;;
         2) PU_STATUS=校验失败; return 0 ;;
         3) PU_STATUS=发布版本过旧; return 0 ;;
     esac
@@ -115,7 +125,7 @@ pu_result() {
 }
 
 pu_check() {
-    PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_NEW='' PU_NOTE='' PU_NEXT=0
+    PU_CACHED_RESULT=0 PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_NEW='' PU_NOTE='' PU_NEXT=0
     if (( ! PU_ACTIVE )); then PU_STATUS=非托管面板; return; fi
     if ! pu_owned; then PU_STATUS=本地已修改; return; fi
     if ! command -v curl >/dev/null || { [[ -n $PANEL_KEY ]] && ! command -v openssl >/dev/null; }; then PU_STATUS=缺少依赖; return; fi
@@ -184,6 +194,7 @@ pu_apply() (
 pu_install() {
     local rc=0
     (( PU_AVAILABLE )) || return 0
+    if [[ $1 == auto && $PU_CACHED_RESULT == 1 ]]; then return 0; fi
     if ! command -v flock >/dev/null || ! command -v tar >/dev/null; then PU_STATUS='缺少 flock 或 tar'; return; fi
     printf '\n  %s正在验证并更新面板…%s\n' "$PU_ACCENT" "$PU_END"
     pu_apply "$1" 2>/dev/null || rc=$?
@@ -253,6 +264,9 @@ pu_details() {
     printf '  %s检查结果%s    %s%s%s\n' "$PU_DIM" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
     printf '  %s自动更新%s    %s\n  %s上次检查%s    %s\n' "$PU_DIM" "$PU_END" "$mode" "$PU_DIM" "$PU_END" "$PU_WHEN"
     pu_rule
+    if (( PU_CACHED_RESULT )); then
+        printf '  本次刷新失败，显示上次成功检查的结果。\n'
+    fi
     case $PU_STATUS in
         本地已修改) printf '  已保留本地修改，暂停更新。\n' ;;
         检查失败) printf '  无法连接发布源，继续使用本机版。\n' ;;
