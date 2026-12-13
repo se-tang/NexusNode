@@ -72,7 +72,7 @@ pu_verify() {
 }
 
 pu_fetch() (
-    local tmp floor=0
+    local dest=${1:-$PU_DIR/stable} tmp floor=0
     tmp=$(mktemp "$PU_DIR/check.XXXXXX") || exit 1
     trap 'rm -f "$tmp"' EXIT
     curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 3 --max-filesize 8192 \
@@ -81,7 +81,7 @@ pu_fetch() (
     if pu_verify "$PU_DIR/stable"; then floor=$PU_NEXT; fi
     pu_verify "$tmp" || exit 2
     (( PU_NEXT >= floor )) || exit 3
-    touch "$tmp" && mv -f "$tmp" "$PU_DIR/stable"
+    touch "$tmp" && mv -f "$tmp" "$dest"
 )
 
 pu_cached() {
@@ -159,7 +159,15 @@ pu_apply() (
     done
     if [[ -z $PANEL_KEY ]]; then
         # The manifest cannot select a URL, a commit to execute or a public key.
-        [[ $(pu_digest "$stage") == "$PU_SOURCE" ]] || exit 5
+        if [[ $(pu_digest "$stage") != "$PU_SOURCE" ]]; then
+            # Bounded single manifest refresh for unsigned publish-window skew (never relaxes digest check)
+            if pu_fetch "$PU_DIR/stable.refresh" 2>/dev/null && pu_verify "$PU_DIR/stable.refresh" 2>/dev/null; then
+                mv -f "$PU_DIR/stable.refresh" "$PU_DIR/stable" 2>/dev/null || true
+                expected=$PU_HEADER
+            fi
+            rm -f "$PU_DIR/stable.refresh" 2>/dev/null || true
+            [[ $(pu_digest "$stage") == "$PU_SOURCE" ]] || exit 5
+        fi
         # A first signing key must come from the verified main source. Verify
         # its signature before running the probe. This scope is a subshell.
         PANEL_KEY=$(sed -n "s/^PANEL_KEY='\([^']*\)'$/\1/p" "$stage/$PU_META") || exit 1

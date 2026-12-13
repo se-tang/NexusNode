@@ -15,8 +15,11 @@ run_doctor() {
     for core in xray sing-box; do
         [[ -f $NEXUS_DIR/$core/config.json ]] || continue
         svc=nexus-${core/-/}
-        if [[ $fix == true ]] && ! service_ctl restart "$svc"; then
-            ui_warn "$core 重启失败"; failed=1; continue
+        if [[ $fix == true ]]; then
+            if ! service_ctl restart "$svc"; then
+                ui_warn "$core 重启失败"; failed=1; continue
+            fi
+            sleep 1
         fi
         if ui_service_active "$svc"; then ui_ok "$core 运行中"
         else ui_warn "$core 未运行"; failed=1; fi

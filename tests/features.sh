@@ -354,13 +354,16 @@ nx_record "$SOCKS_CONF"
 nx_owned "$NEXUS_DIR/xray/config.json"
 jq -e '.routing.rules[] | select(.inboundTag == ["xray-vision-12345"] and .outboundTag == "socks-out")' "$NEXUS_DIR/xray/config.json" >/dev/null
 
-# Restart failure in apply_all_routing must fail and NOT claim success
+# Restart failure in apply_all_routing (when routing changes and service is active) must fail, roll back, and NOT claim success
 (
+    orig_x=$(sha256sum < "$NEXUS_DIR/xray/config.json")
     service_ctl() { return 1; }
-    ui_service_active() { return 1; }
-    reject apply_all_routing > "$root/route_fail.out"
+    ui_service_active() { return 0; }
+    WARP_OVERRIDE=enable reject apply_all_routing > "$root/route_fail.out"
     ! grep -q "已同步更新" "$root/route_fail.out"
     grep -q "服务重启失败" "$root/route_fail.out"
+    [[ $(sha256sum < "$NEXUS_DIR/xray/config.json") == "$orig_x" ]]
+    nx_owned "$NEXUS_DIR/xray/config.json"
 )
 
 xjson=$(build_xray_routing_json)
@@ -386,19 +389,43 @@ sbjson_both=$(WARP_OVERRIDE=enable build_singbox_routing_json)
 echo "$sbjson_both" | jq -e '.route.rules[0].ip_is_private == true and .route.rules[0].outbound == "direct"' >/dev/null
 echo "$sbjson_both" | jq -e '.route.final == "socks-out"' >/dev/null
 
-# 5. ACME renewal permission fix + receipt refresh + service reload
+# 5. ACME renewal permission fix + receipt refresh + service reload (real OpenSSL test CA + ACME proof)
 cert_dir="$NEXUS_DIR/xray/certs/node.example.com"
 nx_directory "$cert_dir"
-printf 'old-cert\n' > "$cert_dir/cert.pem"
-printf 'old-key\n' > "$cert_dir/key.pem"
-chmod 644 "$cert_dir/cert.pem" "$cert_dir/key.pem"
+openssl ecparam -name prime256v1 -genkey -noout -out "$root/f5_ca.key" 2>/dev/null
+openssl req -x509 -new -key "$root/f5_ca.key" -days 365 -subj "/CN=Feature5 Test CA" -out "$root/f5_ca.crt" 2>/dev/null
+_f5_make_cert() {
+    local out_c="$1" out_k="$2" dom="$3"
+    openssl ecparam -name prime256v1 -genkey -noout -out "$out_k" 2>/dev/null
+    openssl req -new -key "$out_k" -subj "/CN=$dom" -addext "subjectAltName=DNS:$dom" -out "$root/f5.csr" 2>/dev/null
+    printf 'subjectAltName=DNS:%s\n' "$dom" > "$root/f5.ext"
+    openssl x509 -req -in "$root/f5.csr" -CA "$root/f5_ca.crt" -CAkey "$root/f5_ca.key" -CAcreateserial \
+        -days 60 -extfile "$root/f5.ext" -out "$out_c" 2>/dev/null
+}
+_f5_make_cert "$cert_dir/cert.pem" "$cert_dir/key.pem" "node.example.com"
+chmod 644 "$cert_dir/cert.pem"; chmod 600 "$cert_dir/key.pem"
 nx_record "$cert_dir/cert.pem"
 nx_record "$cert_dir/key.pem"
+cat > "$NEXUS_DIR/xray/config.json" <<EOF
+{"inbounds":[{"tag":"xray-ws-443","port":443,"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"$cert_dir/cert.pem","keyFile":"$cert_dir/key.pem"}]}}}]}
+EOF
+nx_record "$NEXUS_DIR/xray/config.json"
 
-printf 'renewed-cert\n' > "$cert_dir/cert.pem"
-printf 'renewed-key\n' > "$cert_dir/key.pem"
+export ACME_HOME="$root/f5_acme"
+mkdir -p "$ACME_HOME/node.example.com_ecc"
+_f5_make_cert "$ACME_HOME/node.example.com_ecc/fullchain.cer" "$ACME_HOME/node.example.com_ecc/node.example.com.key" "node.example.com"
+cp "$ACME_HOME/node.example.com_ecc/fullchain.cer" "$cert_dir/cert.pem"
+cp "$ACME_HOME/node.example.com_ecc/node.example.com.key" "$cert_dir/key.pem"
 chmod 644 "$cert_dir/key.pem"
+f5_rcmd="bash ${NX_APP}/nexus.sh _reload-certs node.example.com"
+f5_enc="__ACME_BASE64__START_$(base64_encode_oneline "$f5_rcmd")__ACME_BASE64__END_"
+cat > "$ACME_HOME/node.example.com_ecc/node.example.com.conf" <<EOF
+Le_RealFullChainPath='$cert_dir/cert.pem'
+Le_RealKeyPath='$cert_dir/key.pem'
+Le_ReloadCmd='$f5_enc'
+EOF
 (
+    nx_check_service() { return 0; }
     ui_service_active() { [[ $1 == nexus-xray ]]; }
     service_ctl() { echo "service_ctl:$*" >> "$root/reload.log"; }
     nx_reload_certs "node.example.com"
@@ -688,8 +715,13 @@ jq -e '(.inbounds | length) == 1 and .inbounds[0].port == 23456' "$NEXUS_DIR/xra
 (
     make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
     nx_record "$NEXUS_BIN/xray"
-    service_ctl() { [[ $1 == stop && $2 == nexus-warp ]] && return 0; return 1; }
+    nx_guard_service() { return 0; }
+    # Seed xray config with warp-out so disable_warp_outbound triggers a real routing change
+    service_ctl() { return 0; }
     ui_service_active() { return 1; }
+    WARP_OVERRIDE=enable apply_all_routing >/dev/null
+    service_ctl() { [[ $1 == stop && $2 == nexus-warp ]] && return 0; return 1; }
+    ui_service_active() { return 0; }
     reject disable_warp_outbound > "$root/warp_fail.out"
     ! grep -q "已停用 WARP 分流服务" "$root/warp_fail.out"
 )
@@ -710,11 +742,14 @@ nx_record "$SOCKS_CONF"
 (
     make_script_xray "$NEXUS_BIN/xray" "1.8.0" 0
     nx_record "$NEXUS_BIN/xray"
+    orig_del_x=$(sha256sum < "$NEXUS_DIR/xray/config.json")
     service_ctl() { return 1; }
-    ui_service_active() { return 1; }
+    ui_service_active() { return 0; }
     nx_guard_service() { return 0; }
     reject nx_delete_node "$NEXUS_DIR/links/xray_vision_12345.txt" <<< y > "$root/del_fail.out"
     ! grep -q "已删除节点 xray_vision_12345 并清理其专属 SOCKS5 出口规则" "$root/del_fail.out"
+    [[ $(sha256sum < "$NEXUS_DIR/xray/config.json") == "$orig_del_x" ]]
+    [[ -f "$NEXUS_DIR/links/xray_vision_12345.txt" ]]
 )
 
 # 7c. Externally modified config must fail apply_all_routing & disable_socks_outbound (never false-ok)

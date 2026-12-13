@@ -28,7 +28,11 @@ nx_init() {
         mkdir -m 755 "$NX_STATE" && mkdir -m 700 "$NX_STATE/receipts" || return 1
         tr -d '-' < /proc/sys/kernel/random/uuid > "$NX_STATE/owner" || return 1
     fi
-    nx_load_id || { ui_err '安装标识缺失或异常，已保留原文件。'; return 1; }
+    nx_load_id || {
+        ui_err '安装标识缺失或异常，已保留原文件。'
+        ui_info "请勿手动删除现有数据目录；核对 ${NX_STATE} 残留文件后再执行恢复或清理。"
+        return 1
+    }
     nx_directory "$NEXUS_BIN" && nx_directory "$NX_STATE/log" || return 1
     if [[ ! -e $NEXUS_LOG && ! -L $NEXUS_LOG ]]; then
         (umask 077; set -C; : > "$NEXUS_LOG") && nx_record "$NEXUS_LOG" inode || return 1
@@ -60,9 +64,135 @@ nx_signature() {
 }
 
 nx_record() {
-    local receipt sig
+    local receipt sig tmp
     receipt=$(nx_receipt "$1") && sig=$(nx_signature "$@") || return 1
-    printf '%s\n' "$sig" > "$receipt.tmp" && mv -f "$receipt.tmp" "$receipt"
+    tmp=$(mktemp "${receipt}.tmp.XXXXXX") || return 1
+    if printf '%s\n' "$sig" > "$tmp" && mv -f "$tmp" "$receipt"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# Re-entrant per-install write lock (coordinates concurrent write operations across terminals/CLI).
+# Uses flock when available, falling back to atomic mkdir lock. Exported so synchronous child hooks inherit re-entrancy.
+export NX_LOCK_HELD=${NX_LOCK_HELD:-0}
+
+nx_with_lock() {
+    local wait_sec=0
+    if [[ ${1:-} == --wait=* ]]; then
+        wait_sec=${1#--wait=}
+        shift
+    fi
+    if (( NX_LOCK_HELD > 0 )); then
+        "$@"
+        return $?
+    fi
+    if [[ ! -d $NX_STATE ]]; then
+        local rc_nl=0
+        export NX_LOCK_HELD=1
+        "$@" || rc_nl=$?
+        export NX_LOCK_HELD=0
+        return "$rc_nl"
+    fi
+    local lockfile="$NX_STATE/.tx.lock" rc=0
+    if command -v flock >/dev/null 2>&1; then
+        local fd
+        exec {fd}> "$lockfile" || { ui_err '无法打开操作锁文件。'; return 1; }
+        if (( wait_sec > 0 )); then
+            flock -w "$wait_sec" "$fd" || { exec {fd}>&-; ui_warn '已有其他 NexusNode 写操作正在执行，请稍后重试。'; return 1; }
+        else
+            flock -n "$fd" || { exec {fd}>&-; ui_warn '已有其他 NexusNode 写操作正在执行，请稍后重试。'; return 1; }
+        fi
+        export NX_LOCK_HELD=1
+        export NX_LOCK_FD="$fd"
+        "$@" || rc=$?
+        export NX_LOCK_HELD=0
+        export NX_LOCK_FD=""
+        exec {fd}>&-
+        return "$rc"
+    else
+        local lockdir="$NX_STATE/.tx.lock.d"
+        if ! mkdir "$lockdir" 2>/dev/null; then
+            ui_warn '已有其他 NexusNode 写操作正在执行，请稍后重试。'
+            return 1
+        fi
+        export NX_LOCK_HELD=1
+        "$@" || rc=$?
+        export NX_LOCK_HELD=0
+        rmdir "$lockdir" 2>/dev/null || true
+        return "$rc"
+    fi
+}
+
+nx_node_tag() {
+    local key=$1 mode=$2 port=$3
+    if [[ $key == xray ]]; then
+        printf 'xray-%s-%s' "$mode" "$port"
+    elif [[ $key == singbox ]]; then
+        printf 'sb-%s-%s' "$mode" "$port"
+    else
+        return 1
+    fi
+}
+
+nx_parse_link_file() {
+    local name=${1##*/}
+    [[ $name =~ ^(xray|singbox)_([a-z0-9-]+)_([1-9][0-9]{0,4})\.txt$ ]] || return 1
+    NX_LINK_KEY=${BASH_REMATCH[1]}
+    NX_LINK_MODE=${BASH_REMATCH[2]}
+    NX_LINK_PORT=${BASH_REMATCH[3]}
+    (( 10#$NX_LINK_PORT >= 1 && 10#$NX_LINK_PORT <= 65535 )) || return 1
+    NX_LINK_PORT=$((10#$NX_LINK_PORT))
+    NX_LINK_TAG=$(nx_node_tag "$NX_LINK_KEY" "$NX_LINK_MODE" "$NX_LINK_PORT") || return 1
+}
+
+# Verify a node link file strictly matches a unique inbound (key + port + tag) in its managed config.
+# Returns:
+#   0 = verified 1-to-1 match (sets NX_LINK_KEY/MODE/PORT/TAG, NX_LINK_CFG, NX_LINK_TOTAL, NX_LINK_MATCH_LEGACY)
+#   1 = unrecognized link, missing ownership, or unreadable config
+#   2 = stale/mismatched link (port absent or occupied by a different tag)
+#   3 = duplicate tag / duplicate port / conflicting links
+nx_verify_node_link() {
+    local link=$1 dir field cfg status_out other
+    NX_LINK_KEY=''; NX_LINK_MODE=''; NX_LINK_PORT=''; NX_LINK_TAG=''; NX_LINK_CFG=''; NX_LINK_TOTAL=0; NX_LINK_MATCH_LEGACY=0
+    nx_parse_link_file "$link" || return 1
+    if [[ $NX_LINK_KEY == xray ]]; then dir=xray; field=port; else dir=sing-box; field=listen_port; fi
+    cfg="$NEXUS_DIR/$dir/config.json"
+    NX_LINK_CFG="$cfg"
+    nx_owned "$link" && nx_owned "$cfg" || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    status_out=$(jq -er --arg k "$field" --argjson p "$NX_LINK_PORT" --arg tag "$NX_LINK_TAG" '
+        if (.inbounds | type) != "array" then "bad"
+        else
+            (.inbounds | length) as $total |
+            (.inbounds | map(select(.[$k] == $p))) as $by_port |
+            (.inbounds | map(select(.tag == $tag))) as $by_tag |
+            if ($by_port | length) > 1 or ($by_tag | length) > 1 then "dup"
+            elif ($by_port | length) == 0 then "stale"
+            elif ($by_port[0].tag // "") == $tag then "ok \($total) 0"
+            elif ($by_port[0].tag // "") == "" then "ok \($total) 1"
+            else "stale"
+            end
+        end
+    ' "$cfg" 2>/dev/null) || return 1
+    case "$status_out" in
+        ok\ *)
+            read -r _ NX_LINK_TOTAL NX_LINK_MATCH_LEGACY <<< "$status_out"
+            # Check for duplicate link files pointing to the same (key, port)
+            local link_count=0
+            for other in "$NEXUS_DIR/links/${NX_LINK_KEY}_"*"_${NX_LINK_PORT}.txt"; do
+                [[ -e $other || -L $other ]] && (( ++link_count ))
+            done
+            if (( link_count > 1 )); then
+                return 3
+            fi
+            return 0
+            ;;
+        stale) return 2 ;;
+        dup) return 3 ;;
+        *) return 1 ;;
+    esac
 }
 
 nx_owned() {
@@ -255,9 +385,13 @@ nx_background() {
         cmd=$(nx_service_cmd "$svc") || return 1
         local -a args
         read -ra args <<< "$cmd"
-        nohup "${args[@]}" >> "$NX_STATE/log/$svc.log" 2>&1 </dev/null &
-        pid=$!
-        echo "$pid" > "$pidfile"
+        (
+            if [[ -n "${NX_LOCK_FD:-}" ]]; then eval "exec ${NX_LOCK_FD}>&-" 2>/dev/null || true; fi
+            unset NX_LOCK_HELD NX_LOCK_FD
+            nohup "${args[@]}" >> "$NX_STATE/log/$svc.log" 2>&1 </dev/null &
+            echo "$!" > "$pidfile"
+        )
+        read -r pid < "$pidfile" || return 1
         sleep 1
         if ! nx_pid_matches "$pid" "$svc"; then
             kill -0 "$pid" 2>/dev/null || rm -f "$pidfile"
@@ -266,11 +400,52 @@ nx_background() {
     fi
 }
 
+# Only for files replaced by rename under the write lock. A hard link preserves
+# the inode in the receipt. Across filesystems, restore a copy and re-register.
+nx_snapshot_file() {
+    local file=$1 save=$2 receipt
+    nx_available "$file" || return 1
+    receipt=$(nx_receipt "$file") || return 1
+    if [[ -f $file ]]; then
+        ln "$file" "$save.hl" 2>/dev/null || cp -p "$file" "$save.copy" || return 1
+    fi
+    if [[ -e $receipt || -L $receipt ]]; then
+        [[ -f $receipt && ! -L $receipt ]] && cp -p "$receipt" "$save.rec" || return 1
+    fi
+}
+
+nx_restore_file() {
+    local file=$1 save=$2 receipt tmp
+    receipt=$(nx_receipt "$file") || return 1
+    [[ ! -L $file && ! -L $receipt ]] || return 1
+    if [[ -f $save.hl ]]; then
+        [[ $save.hl -ef $file ]] || mv -f -- "$save.hl" "$file" || return 1
+    elif [[ -f $save.copy ]]; then
+        tmp=$(mktemp "${file}.restore.XXXXXX") || return 1
+        cp -p "$save.copy" "$tmp" && mv -f -- "$tmp" "$file" || { rm -f -- "$tmp"; return 1; }
+        nx_record "$file" && nx_owned "$file"
+        return $?
+    else
+        rm -f -- "$file" || return 1
+    fi
+    if [[ -f $save.rec ]]; then
+        mv -f -- "$save.rec" "$receipt" || return 1
+    else
+        rm -f -- "$receipt" || return 1
+    fi
+    [[ ! -e $file ]] || nx_owned "$file"
+}
+
 nx_save_link() {
     local key=$1 mode=$2 port=$3 link=$4 old file="$NEXUS_DIR/links/${1}_${2}_${3}.txt"
     [[ $key =~ ^(xray|singbox)$ && $mode =~ ^[a-z0-9-]+$ && $port =~ ^[0-9]+$ ]] || return 1
     nx_available "$file" || return 1
-    (umask 077; printf '%s\n' "$link" > "$file") && nx_record "$file" || return 1
+    local tmp
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    printf '%s\n' "$link" > "$tmp" && mv -f -- "$tmp" "$file" && nx_record "$file" || {
+        rm -f -- "$tmp"
+        return 1
+    }
     for old in "$NEXUS_DIR/links/${key}_"*"_$port.txt"; do
         if [[ $old != "$file" ]] && nx_owned "$old"; then nx_remove "$old" || return 1; fi
     done

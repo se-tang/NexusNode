@@ -74,13 +74,13 @@ ui_ask() {
             printf '%s回车使用%s值 · %s' "$C_GRAY" "$tag" "$C_RESET"
         fi
         printf '%s输入隐藏%s  ' "$C_GRAY" "$C_RESET"
-        read -rs input_val || exit 0
+        read -rs input_val || exit "${NX_INPUT_EOF_STATUS:-0}"
         printf '\n'
     else
         if [[ -n $default_val ]]; then
             printf '%s%s %s%s  ' "$C_GRAY" "$tag" "$default_val" "$C_RESET"
         fi
-        read -r input_val || exit 0
+        read -r input_val || exit "${NX_INPUT_EOF_STATUS:-0}"
         if [[ ! -t 0 || ! -t 1 ]]; then printf '\n'; fi
     fi
     printf -v "$__resultvar" '%s' "${input_val:-$default_val}"

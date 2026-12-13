@@ -8,7 +8,6 @@ ensure_singbox_binary() {
     if [[ -x "${NEXUS_BIN}/sing-box" ]] && "${NEXUS_BIN}/sing-box" version >/dev/null 2>&1; then
         return 0
     fi
-    rm -f "${NEXUS_BIN}/sing-box"
 
     local arch sb_arch="amd64" libc_suffix=""
     arch=$(uname -m)
@@ -25,17 +24,30 @@ ensure_singbox_binary() {
     local pkg_name="sing-box-${ver}-linux-${sb_arch}${libc_suffix}"
     local work
     work=$(mktemp -d "$NX_STATE/download.XXXXXX") || return 1
-    run_step "下载官方 sing-box v${ver}${libc_suffix} 高性能内核" "
+    mkdir -p "$work/new" || { rm -rf -- "$work"; return 1; }
+    if ! run_step "下载官方 sing-box v${ver}${libc_suffix} 高性能内核" "
         curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg_name}.tar.gz -o ${work}/sb.tar.gz &&
         tar -xzf ${work}/sb.tar.gz -C ${work} &&
-        mv ${work}/${pkg_name}/sing-box ${NEXUS_BIN}/sing-box &&
-        chmod +x ${NEXUS_BIN}/sing-box
-    " || { rm -rf -- "$work"; return 1; }
+        mv ${work}/${pkg_name}/sing-box ${work}/new/sing-box &&
+        chmod +x ${work}/new/sing-box
+    "; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if [[ ! -x "${work}/new/sing-box" ]] || ! "${work}/new/sing-box" version >/dev/null 2>&1; then
+        rm -rf -- "$work"
+        ui_err "下载的 sing-box 无法运行，已保留原有文件。"
+        return 1
+    fi
+    if ! mv -f "${work}/new/sing-box" "${NEXUS_BIN}/sing-box" || ! nx_record "$NEXUS_BIN/sing-box"; then
+        rm -rf -- "$work"
+        return 1
+    fi
     rm -rf -- "$work"
-    nx_record "$NEXUS_BIN/sing-box"
 }
 
 upgrade_singbox_binary() {
+    if (( NX_LOCK_HELD == 0 )); then nx_with_lock upgrade_singbox_binary "$@"; return $?; fi
     if [[ ! -x "${NEXUS_BIN}/sing-box" ]]; then
         ui_info "未安装 sing-box，已跳过。"
         return 0
@@ -160,7 +172,7 @@ upsert_singbox_inbound() {
     local port="$2"
     local cfg="${NEXUS_DIR}/sing-box/config.json"
     local routing_json tmp_dir tmp
-    routing_json=$(build_singbox_routing_json)
+    routing_json=$(build_singbox_routing_json) || return 1
     tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
     tmp="${tmp_dir}/config.json"
 
@@ -227,15 +239,186 @@ deploy_singbox_service() {
     create_service "nexus-singbox" "${NEXUS_BIN}/sing-box run -c ${cfg}" "NexusNode sing-box Service"
 }
 
+# Stage a 365-day ECC self-signed cert in stage_dir without touching final_cert_dir.
+stage_self_signed_tls() {
+    local stage_dir="$1" final_cert_dir="$2" sni="${3:-}" pub_ip="${4:-}"
+    nx_available "$final_cert_dir/cert.pem" && nx_available "$final_cert_dir/key.pem" || return 1
+    if [[ -z "$sni" ]]; then
+        prompt_camouflage_sni sni 0
+    fi
+    TLS_DOMAIN="$(validate_sni "$sni")" || return 1
+    local san="DNS:${TLS_DOMAIN}"
+    [[ -n "$pub_ip" && "$pub_ip" != *:* ]] && san="${san},IP:${pub_ip}"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -days 365 \
+        -keyout "${stage_dir}/key.pem" \
+        -out "${stage_dir}/cert.pem" \
+        -subj "/CN=${TLS_DOMAIN}" \
+        -addext "subjectAltName=${san}" >/dev/null 2>&1 || {
+        ui_err "生成 365 天 ECC 自签证书失败。"
+        return 1
+    }
+    TLS_CERT_FILE="${final_cert_dir}/cert.pem"
+    TLS_KEY_FILE="${final_cert_dir}/key.pem"
+    TLS_INSECURE=1
+    TLS_CERT_SHA256="$(openssl x509 -in "${stage_dir}/cert.pem" -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}' | tr -d ':\r\n' | tr 'A-F' 'a-f')"
+    [[ -n "$TLS_CERT_SHA256" ]] || { ui_err "读取自签证书指纹失败。"; return 1; }
+}
+
+_build_singbox_candidate_file() {
+    local inbound_json="$1" port="$2" out_file="$3"
+    local cfg="${NEXUS_DIR}/sing-box/config.json"
+    local routing_json
+    routing_json=$(build_singbox_routing_json) || return 1
+    if [[ -s "$cfg" ]]; then
+        if ! command -v jq >/dev/null 2>&1 || ! jq -e '.inbounds | type == "array"' "$cfg" >/dev/null 2>&1; then
+            ui_err "无法解析现有 sing-box 配置，已取消操作以避免覆盖已有节点。"
+            return 1
+        fi
+        if ! (umask 077; jq --argjson inb "$inbound_json" --argjson p "$port" --argjson r "$routing_json" \
+            '.inbounds = ((.inbounds // []) | map(select(.listen_port != $p))) + [$inb] | .outbounds = $r.outbounds | .route = $r.route' \
+            "$cfg" > "$out_file" 2>/dev/null) || [[ ! -s "$out_file" ]]; then
+            ui_err "合并现有 sing-box 配置失败，已保留原有节点配置。"
+            return 1
+        fi
+    else
+        local routing_block
+        routing_block=$(build_singbox_routing)
+        (umask 077; cat > "$out_file" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "inbounds": [
+    ${inbound_json}
+  ],
+${routing_block}
+}
+EOF
+        )
+    fi
+    chmod 600 "$out_file"
+}
+
+# Atomic node commit for sing-box: validates candidate config against staged cert BEFORE touching live files,
+# commits certs + config + service + link + hop rules, cleans obsolete protocol resources, and rolls back on failure.
+deploy_singbox_transaction() {
+    if (( NX_LOCK_HELD == 0 )); then nx_with_lock deploy_singbox_transaction "$@"; return $?; fi
+    local inbound_json="$1" port="$2" mode="$3" link_text="$4" proto_csv="${5:-tcp}"
+    local cert_dir="${6:-}" arg7="${7:-}" arg8="${8:-}"
+    local staged_src="" cert_domain="" cert_ip="" hop_range=""
+    if [[ -n "$arg7" && -d "$arg7" ]]; then
+        staged_src="$arg7"
+        hop_range="$arg8"
+    elif [[ -n "$cert_dir" && -n "$arg7" ]]; then
+        cert_domain="$arg7"
+        cert_ip="$arg8"
+    else
+        hop_range="$arg8"
+    fi
+
+    local cfg="${NEXUS_DIR}/sing-box/config.json"
+    local SOCKS_IGNORE=0 work rc=0
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 && $mode =~ ^[a-z0-9-]+$ ]] || return 1
+    nx_available "$cfg" && nx_plan_node_routes "$cfg" listen_port "$port" "sb-$mode-$port" || return 1
+    if [[ -n "$cert_dir" ]]; then
+        nx_available "$cert_dir/cert.pem" && nx_available "$cert_dir/key.pem" || return 1
+    fi
+
+    # Pre-validate hop range & overlap BEFORE touching any live file!
+    if [[ "$mode" == "hy2" && -n "$hop_range" ]]; then
+        if [[ ! "$hop_range" =~ ^[1-9][0-9]{0,4}:[1-9][0-9]{0,4}$ ]]; then
+            ui_err "无效的端口跳跃范围格式: ${hop_range}"
+            return 1
+        fi
+        local hs="${hop_range%:*}" he="${hop_range#*:}"
+        if (( 10#$hs < 1 || 10#$he > 65535 || 10#$hs > 10#$he )); then
+            ui_err "端口跳跃范围越界: ${hop_range}"
+            return 1
+        fi
+        nx_check_hop_overlap "$port" "$((10#$hs))" "$((10#$he))" || return 1
+    fi
+
+    work=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tx.XXXXXX") || return 1
+
+    # Prepare staged cert inside $work/staged_cert
+    if [[ -n "$staged_src" && -f "$staged_src/cert.pem" && -f "$staged_src/key.pem" ]]; then
+        mkdir -p "$work/staged_cert" || { rm -rf -- "$work"; return 1; }
+        cp -a "$staged_src/cert.pem" "$work/staged_cert/cert.pem" &&
+            cp -a "$staged_src/key.pem" "$work/staged_cert/key.pem" || { rm -rf -- "$work"; return 1; }
+    elif [[ -n "$cert_dir" && -n "$cert_domain" ]]; then
+        mkdir -p "$work/staged_cert" || { rm -rf -- "$work"; return 1; }
+        local san="DNS:${cert_domain}"
+        [[ -n "$cert_ip" && "$cert_ip" != *:* ]] && san="${san},IP:${cert_ip}"
+        if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -days 365 \
+            -keyout "$work/staged_cert/key.pem" \
+            -out "$work/staged_cert/cert.pem" \
+            -subj "/CN=${cert_domain}" \
+            -addext "subjectAltName=${san}" >/dev/null 2>&1; then
+            rm -rf -- "$work"
+            return 1
+        fi
+    fi
+
+    # Build & validate candidate config WITHOUT touching live config or live certs!
+    if ! _build_singbox_candidate_file "$inbound_json" "$port" "$work/cand_config.json"; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    cp -a "$work/cand_config.json" "$work/check_config.json" || { rm -rf -- "$work"; return 1; }
+    if [[ -n "$cert_dir" && -f "$work/staged_cert/cert.pem" ]] && command -v jq >/dev/null 2>&1; then
+        jq --arg fc "$cert_dir/cert.pem" --arg fk "$cert_dir/key.pem" \
+           --arg sc "$work/staged_cert/cert.pem" --arg sk "$work/staged_cert/key.pem" \
+           'walk(if type == "string" then (if . == $fc then $sc elif . == $fk then $sk else . end) else . end)' \
+           "$work/cand_config.json" > "$work/check_config.json" 2>/dev/null || { rm -rf -- "$work"; return 1; }
+    fi
+    if ! "${NEXUS_BIN}/sing-box" check -c "$work/check_config.json" >/dev/null 2>&1; then
+        ui_err "sing-box 配置文件校验失败："
+        "${NEXUS_BIN}/sing-box" check -c "$work/check_config.json" || true
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    ensure_nexus_user
+    nx_commit_node "$work" singbox "$port" "$mode" "$link_text" "$proto_csv" "$cert_dir" "$hop_range" || rc=$?
+    if (( rc != 2 )); then rm -rf -- "$work"; fi
+    (( rc == 0 )) || return "$rc"
+
+    local port_cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"
+    if [[ -z "$cert_dir" && -d "$port_cert_dir" ]]; then
+        local cf
+        for cf in "$port_cert_dir"/{cert,key}.pem; do
+            if [[ -e "$cf" || -L "$cf" ]] && ! grep -Fq "$cf" "$cfg" 2>/dev/null; then
+                nx_remove "$cf" 2>/dev/null || true
+            fi
+        done
+        nx_trim "$port_cert_dir" 2>/dev/null || true
+    fi
+    return 0
+}
+
+build_mixed_inbound_json() {
+    local tag="$1" port="$2" username="$3" password="$4"
+    [[ -n "$tag" && "$port" =~ ^[1-9][0-9]{0,4}$ && -n "$username" && -n "$password" ]] || return 1
+    jq -n --arg tag "$tag" --argjson port "$((10#$port))" --arg u "$username" --arg p "$password" \
+        '{type:"mixed",tag:$tag,listen:"::",listen_port:$port,users:[{username:$u,password:$p}]}'
+}
+
 # Usage: deploy_singbox_node [reality|hy2|tuic|anytls|ss2022|mixed] [port] [hop_range] [sni]
-deploy_singbox_node() {
+deploy_singbox_node() (
+    # Scope signal/EOF handling to this deployment, never the parent menu.
+    local stage_cert="" NX_INPUT_EOF_STATUS=1
+    trap 'if [[ -n $stage_cert ]]; then rm -rf -- "$stage_cert"; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     local mode="${1:-hy2}"
     local port="${2:-}"
     local hop_range="${3:-}"
     local sni="${4:-}"
 
+    nx_with_lock true || return 1
     nx_guard_service nexus-singbox new && nx_available "$NEXUS_DIR/sing-box/config.json" || return 1
-    ensure_singbox_binary || return 1
+    nx_with_lock ensure_singbox_binary || return 1
 
     local pub_ip url_ip
     pub_ip=$(get_public_ip)
@@ -259,7 +442,7 @@ deploy_singbox_node() {
     fi
 
     local cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"
-    nx_directory "$cert_dir" || return 1
+    local tx_cert_dir="" proto_csv="tcp" eff_hop=""
     local tag="sb-${mode}-${port}"
     local inbound_json="" share_link="" title="" extra=""
 
@@ -270,7 +453,8 @@ deploy_singbox_node() {
             else
                 sni="$(validate_sni "$sni")" || return 1
                 if ! is_allowed_reality_sni "$sni"; then
-                    ui_warn "手动指定的域名属于不推荐用于 Reality 的类型: ${sni}"
+                    ui_err "手动指定的域名不符合 Reality 伪装规范（禁止 Apple/CDN/动态域名）: ${sni}"
+                    return 1
                 fi
             fi
 
@@ -310,20 +494,26 @@ deploy_singbox_node() {
 }
 EOF
 )
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "tcp" || return 1
+            proto_csv="tcp"
             title="sing-box VLESS-TCP+Reality (Vision)"
             extra="SNI: ${sni} | ShortID: ${short_id}"
             share_link="vless://${uuid}@${url_ip}:${port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}&type=tcp&flow=xtls-rprx-vision#Nexus-SB-Reality-${pub_ip}"
             ;;
         hy2)
-            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
+            stage_cert=$(umask 077 && mktemp -d "${NX_STATE}/sbcert.XXXXXX") || return 1
+            stage_self_signed_tls "$stage_cert" "$cert_dir" "$sni" "$pub_ip" || return 1
+            tx_cert_dir="$cert_dir"
 
             local use_obfs="N" obfs_block="" obfs_query="" obfs_info="关闭"
             if [[ "$NON_INTERACTIVE" != "true" ]]; then
                 ui_ask "是否开启 Salamander 混淆 (仅在 UDP 被限速时开启, y/N)" "N" use_obfs
-                ui_ask "UDP 端口跳跃范围 (留空或输入如 30000:40000)" "30000:40000" hop_range
+                ui_ask "UDP 端口跳跃范围 (回车默认 30000:40000，输入 off 关闭，或起始:结束)" "30000:40000" hop_range
             fi
+            case "${hop_range,,}" in
+                off|none|disable|0) eff_hop="" ;;
+                "") eff_hop="" ;;
+                *) eff_hop="$hop_range" ;;
+            esac
 
             local password
             password=$(openssl rand -hex 12)
@@ -352,22 +542,21 @@ ${obfs_block}
 }
 EOF
 )
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "udp" || return 1
+            proto_csv="udp"
             local mport_query="" mport_extra=""
-            if [[ -n "$hop_range" && "$hop_range" =~ ^[0-9]+:[0-9]+$ ]]; then
-                if setup_hy2_port_hopping "$port" "$hop_range"; then
-                    local mport_str="${hop_range/:/-}"
-                    mport_query="&mport=${mport_str}"
-                    mport_extra=" | 跳跃: ${mport_str}"
-                fi
+            if [[ -n "$eff_hop" ]]; then
+                local mport_str="${eff_hop/:/-}"
+                mport_query="&mport=${mport_str}"
+                mport_extra=" | 跳跃: ${mport_str}"
             fi
             title="sing-box Hysteria 2"
             extra="SNI: ${TLS_DOMAIN} | 混淆: ${obfs_info}${mport_extra}"
             share_link="hysteria2://${password}@${url_ip}:${port}/?sni=${TLS_DOMAIN}&insecure=1&pinSHA256=${TLS_CERT_SHA256}${obfs_query}${mport_query}#Nexus-Hy2-${pub_ip}"
             ;;
         tuic)
-            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
+            stage_cert=$(umask 077 && mktemp -d "${NX_STATE}/sbcert.XXXXXX") || return 1
+            stage_self_signed_tls "$stage_cert" "$cert_dir" "$sni" "$pub_ip" || return 1
+            tx_cert_dir="$cert_dir"
             local uuid password
             uuid=$(cat /proc/sys/kernel/random/uuid)
             password=$(openssl rand -hex 12)
@@ -392,14 +581,15 @@ EOF
 }
 EOF
 )
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "udp" || return 1
+            proto_csv="udp"
             title="sing-box TUIC v5"
             extra="SNI: ${TLS_DOMAIN} | CC: bbr"
             share_link="tuic://${uuid}:${password}@${url_ip}:${port}?congestion_control=bbr&alpn=h3&sni=${TLS_DOMAIN}&allow_insecure=1#Nexus-TUIC-${pub_ip}"
             ;;
         anytls)
-            prepare_self_signed_tls "$cert_dir" "$sni" "$pub_ip" || return 1
+            stage_cert=$(umask 077 && mktemp -d "${NX_STATE}/sbcert.XXXXXX") || return 1
+            stage_self_signed_tls "$stage_cert" "$cert_dir" "$sni" "$pub_ip" || return 1
+            tx_cert_dir="$cert_dir"
             local password
             password=$(openssl rand -hex 12)
 
@@ -418,8 +608,7 @@ EOF
 }
 EOF
 )
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "tcp" || return 1
+            proto_csv="tcp"
             title="sing-box AnyTLS"
             extra="SNI: ${TLS_DOMAIN}"
             share_link="anytls://${password}@${url_ip}:${port}/?sni=${TLS_DOMAIN}&insecure=1#Nexus-AnyTLS-${pub_ip}"
@@ -439,15 +628,14 @@ EOF
 }
 EOF
 )
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "tcp" "udp" || return 1
+            proto_csv="tcp,udp"
             creds_b64=$(base64_encode_oneline "${method}:${password}")
             title="sing-box Shadowsocks-2022"
             extra="加密: ${method}"
             share_link="ss://${creds_b64}@${url_ip}:${port}#Nexus-SS2022-${pub_ip}"
             ;;
         mixed)
-            local username password
+            local username password enc_u enc_p
             username="nexus_$(openssl rand -hex 3)"
             password=$(openssl rand -hex 8)
             if [[ "$NON_INTERACTIVE" != "true" ]]; then
@@ -455,21 +643,13 @@ EOF
                 ui_ask "SOCKS5/HTTP 密码" "$password" password "随机"
             fi
 
-            inbound_json=$(cat <<EOF
-{
-  "type": "mixed",
-  "tag": "${tag}",
-  "listen": "::",
-  "listen_port": ${port},
-  "users": [ { "username": "${username}", "password": "${password}" } ]
-}
-EOF
-)
-            upsert_singbox_inbound "$inbound_json" "$port" || return 1
-            deploy_singbox_service "$port" "tcp" || return 1
+            inbound_json=$(build_mixed_inbound_json "$tag" "$port" "$username" "$password") || return 1
+            proto_csv="tcp"
+            enc_u=$(nx_url_encode "$username")
+            enc_p=$(nx_url_encode "$password")
             title="sing-box SOCKS5 / HTTP"
             extra="账号: ${username} | 密码: ${password}"
-            share_link="socks://${username}:${password}@${url_ip}:${port}#Nexus-Mixed-${pub_ip}"
+            share_link="socks://${enc_u}:${enc_p}@${url_ip}:${port}#Nexus-Mixed-${pub_ip}"
             ;;
         *)
             ui_err "未知 sing-box 协议模式: ${mode}"
@@ -477,6 +657,10 @@ EOF
             ;;
     esac
 
-    nx_save_link singbox "$mode" "$port" "$share_link" || return 1
+    # Finish the short locked commit or rollback before accepting cancellation.
+    trap ':' INT TERM HUP
+    local tx_rc=0
+    nx_with_lock deploy_singbox_transaction "$inbound_json" "$port" "$mode" "$share_link" "$proto_csv" "$tx_cert_dir" "$stage_cert" "$eff_hop" || tx_rc=$?
+    (( tx_rc == 0 )) || return "$tx_rc"
     ui_node_card "$title" "$pub_ip" "$port" "$extra" "$share_link"
-}
+)

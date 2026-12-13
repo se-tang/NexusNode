@@ -17,10 +17,14 @@ jobs:
           fetch-depth: 0
       - name: Offline tests
         run: |
-          bash tests/ownership.sh
-          bash tests/tune.sh
-          bash tests/features.sh
-          bash tests/update.sh
+          set -euo pipefail
+          for script in *.sh lib/*.sh core/*.sh modules/*.sh scripts/*.sh tests/*.sh tests/*.bash; do
+            bash -n "$script"
+          done
+          for suite in tests/*.sh; do
+            echo "Running $suite"
+            bash "$suite"
+          done
       - name: Sign and publish changed management scripts
         env:
           PANEL_SIGNING_KEY: ${{ secrets.PANEL_SIGNING_KEY }}

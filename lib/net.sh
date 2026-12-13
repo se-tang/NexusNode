@@ -77,51 +77,86 @@ public global www.afrinic.net
 EOF
 }
 
+# RFC 3986 percent-encoding for share link userinfo / query values (preserves raw input on decode)
+nx_url_encode() {
+    local s="$1"
+    if command -v jq >/dev/null 2>&1; then
+        jq -rn --arg s "$s" '$s | @uri'
+        return $?
+    fi
+    local LC_ALL=C i ch
+    for (( i = 0; i < ${#s}; i++ )); do
+        ch="${s:i:1}"
+        case "$ch" in
+            [a-zA-Z0-9.~_-]) printf '%s' "$ch" ;;
+            *) printf '%%%02X' "'$ch" ;;
+        esac
+    done
+}
+
+# 0 = in use, 1 = free, 2 = probe failed / ss unavailable
 is_port_in_use() {
-    local port="$1"
-    ss -tuln 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"
+    local port="$1" out
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || return 2
+    command -v ss >/dev/null 2>&1 || return 2
+    out=$(ss -tuln 2>/dev/null) || return 2
+    grep -qE "[:.]${port}[[:space:]]" <<< "$out"
 }
 
 random_high_port() {
-    local port attempts=0
+    local port attempts=0 rc
     while (( attempts < 50 )); do
         port=$(( RANDOM % 50000 + 10000 ))
-        if ! is_port_in_use "$port"; then
-            echo "$port"
+        rc=0
+        is_port_in_use "$port" || rc=$?
+        if (( rc == 1 )); then
+            printf '%s\n' "$port"
             return 0
+        elif (( rc == 2 )); then
+            ui_err "端口探测工具不可用，无法确认空闲端口。" >&2
+            return 1
         fi
         ((attempts++))
     done
-    ui_err "无法找到可用高位端口。"
+    ui_err "无法找到可用高位端口。" >&2
     return 1
 }
 
 get_valid_port() {
-    local input_port="${1:-}"
-    input_port="$(echo "$input_port" | tr -d '[:space:]')"
-    if [[ -z "$input_port" ]]; then
+    local raw="${1:-}"
+    # Trim leading/trailing whitespace only; internal whitespace MUST be rejected!
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    if [[ -z "$raw" ]]; then
         random_high_port
         return $?
     fi
-    if [[ ! "$input_port" =~ ^[0-9]+$ ]] || (( input_port < 1 || input_port > 65535 )); then
-        ui_err "端口必须是 1-65535 之间的整数。"
+    if [[ ! "$raw" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$raw < 1 || 10#$raw > 65535 )); then
+        ui_err "端口必须是 1-65535 之间的十进制整数（不含前导零或空格）。" >&2
         return 1
     fi
-    if is_port_in_use "$input_port"; then
-        ui_warn "端口 ${input_port} 当前已被占用（若为覆盖重装则继续）。"
+    local rc=0
+    is_port_in_use "$raw" || rc=$?
+    if (( rc == 0 )); then
+        ui_warn "端口 ${raw} 当前已被占用（若为覆盖重装则继续）。" >&2
+    elif (( rc == 2 )); then
+        ui_warn "无法检测端口 ${raw} 是否被占用，请自行核对。" >&2
     fi
-    echo "$input_port"
+    printf '%s\n' "$((10#$raw))"
 }
 
 get_cf_https_port() {
-    local p
+    local p rc
     for p in 443 8443 2053 2083 2087 2096; do
-        if ! is_port_in_use "$p"; then
-            echo "$p"
+        rc=0
+        is_port_in_use "$p" || rc=$?
+        if (( rc == 1 )); then
+            printf '%s\n' "$p"
             return 0
         fi
     done
-    echo "443"
+    ui_err "所有 Cloudflare HTTPS 候选端口 (443/8443/2053/2083/2087/2096) 均已被占用或无法确认可用。" >&2
+    return 1
 }
 
 # 0 = direct/grey cloud, 1 = CDN/orange cloud, 2 = unresolved
@@ -879,29 +914,178 @@ generate_self_signed_cert() {
         nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem"
 }
 
-# Safely fix permissions, refresh ownership receipts, and reload services after ACME renewal
+# Validate a certificate + private key pair for a domain.
+# If require_ca=1, also reject self-signed certificates (for formal/direct TLS reuse).
+nx_cert_validate_pair() {
+    local cert="$1" key="$2" domain="$3" require_ca="${4:-0}"
+    domain="$(validate_sni "$domain" 2>/dev/null || true)"
+    [[ -n "$domain" ]] || return 1
+    [[ -f "$cert" && ! -L "$cert" && -s "$cert" ]] || return 1
+    [[ -f "$key" && ! -L "$key" && -s "$key" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout -checkhost "$domain" >/dev/null 2>&1 || return 1
+    local cert_pub key_pub
+    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout 2>/dev/null || true)
+    key_pub=$(openssl pkey -in "$key" -pubout 2>/dev/null || true)
+    [[ -n "$cert_pub" && -n "$key_pub" && "$cert_pub" == "$key_pub" ]] || return 1
+    if (( require_ca )); then
+        local subj iss
+        subj=$(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null || true)
+        iss=$(openssl x509 -in "$cert" -noout -issuer -nameopt RFC2253 2>/dev/null || true)
+        [[ -n "$subj" && -n "$iss" && "${subj#subject=}" != "${iss#issuer=}" ]] || return 1
+    fi
+    return 0
+}
+
+# Decode an acme.sh Le_ReloadCmd / Le_Real* value (strips surrounding quotes and base64 wrapper).
+_nx_acme_decode_val() {
+    local raw="$1"
+    raw=${raw#\'}
+    raw=${raw%\'}
+    raw=${raw#\"}
+    raw=${raw%\"}
+    if [[ "$raw" == __ACME_BASE64__START_*__ACME_BASE64__END_ ]]; then
+        local b64=${raw#__ACME_BASE64__START_}
+        b64=${b64%__ACME_BASE64__END_}
+        printf '%s' "$b64" | base64 -d 2>/dev/null || true
+    else
+        printf '%s' "$raw"
+    fi
+}
+
+# Verify that a single acme.sh directory (ECC or RSA — never split across both) owns cert & key.
+# Prints matched acme_dir on success. Returns 0 on match, 1 otherwise.
+nx_acme_find_verified_conf() {
+    local domain="$1" cert="$2" key="$3" allow_legacy="${4:-0}"
+    domain="$(validate_sni "$domain" 2>/dev/null || true)"
+    [[ -n "$domain" ]] || return 1
+    local acme_home="${ACME_HOME:-/root/.acme.sh}" acme_dir conf
+    local line decoded r_full r_key cmd_ok
+    for acme_dir in "${acme_home}/${domain}_ecc" "${acme_home}/${domain}"; do
+        [[ -d "$acme_dir" && ! -L "$acme_dir" ]] || continue
+        conf="${acme_dir}/${domain}.conf"
+        [[ -f "$conf" && ! -L "$conf" ]] || continue
+        [[ -f "${acme_dir}/fullchain.cer" && ! -L "${acme_dir}/fullchain.cer" ]] || continue
+        [[ -f "${acme_dir}/${domain}.key" && ! -L "${acme_dir}/${domain}.key" ]] || continue
+
+        line=$(grep -m 1 '^Le_RealFullChainPath=' "$conf" 2>/dev/null || true)
+        r_full=$(_nx_acme_decode_val "${line#Le_RealFullChainPath=}")
+        line=$(grep -m 1 '^Le_RealKeyPath=' "$conf" 2>/dev/null || true)
+        r_key=$(_nx_acme_decode_val "${line#Le_RealKeyPath=}")
+        if (( allow_legacy )); then
+            [[ ( -z "$r_full" || "$r_full" == "$cert" ) && ( -z "$r_key" || "$r_key" == "$key" ) ]] || continue
+        else
+            [[ "$r_full" == "$cert" && "$r_key" == "$key" ]] || continue
+        fi
+
+        line=$(grep -m 1 '^Le_ReloadCmd=' "$conf" 2>/dev/null || true)
+        [[ -n "$line" ]] || continue
+        decoded=$(_nx_acme_decode_val "${line#Le_ReloadCmd=}")
+        cmd_ok=0
+        case "$decoded" in
+            "bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _reload-certs ${domain}"|\
+            "bash ${NX_APP}/nexus.sh _reload-certs ${domain}")
+                cmd_ok=1 ;;
+            'systemctl restart nexus-xray nexus-singbox 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true'|\
+            'systemctl restart nexus-xray 2>/dev/null || true; systemctl restart nexus-singbox 2>/dev/null || true'|\
+            'systemctl restart nexus-xray 2>/dev/null || rc-service nexus-xray restart 2>/dev/null || true'|\
+            'systemctl restart nexus-xray nexus-singbox 2>/dev/null || true')
+                (( allow_legacy )) && cmd_ok=1 ;;
+        esac
+        (( cmd_ok )) || continue
+
+        cmp -s "$cert" "${acme_dir}/fullchain.cer" && cmp -s "$key" "${acme_dir}/${domain}.key" || continue
+        printf '%s\n' "$acme_dir"
+        return 0
+    done
+    return 1
+}
+
+# Check whether a managed service's config actually references the given cert or key path.
+nx_service_uses_cert() {
+    local svc="$1" cert="$2" key="$3" cfg=""
+    case "$svc" in
+        nexus-xray) cfg="${XRAY_CFG:-$NEXUS_DIR/xray/config.json}" ;;
+        nexus-singbox) cfg="${SINGBOX_CFG:-$NEXUS_DIR/sing-box/config.json}" ;;
+        *) return 1 ;;
+    esac
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    grep -Fq "$cert" "$cfg" 2>/dev/null || grep -Fq "$key" "$cfg" 2>/dev/null
+}
+
+# Safely verify ACME source + X.509 pair, update permissions & receipts atomically, and reload only affected running services.
 nx_reload_certs() {
-    local domain="${1:-}" svc
-    nx_load_id || return 0
+    if (( NX_LOCK_HELD == 0 )); then nx_with_lock --wait=5 nx_reload_certs "$@"; return $?; fi
+    local domain="${1:-}" svc failed=0
+    nx_load_id || { ui_err '未找到可信安装标识，已拒绝证书重载。'; return 1; }
+    domain="$(validate_sni "$domain" 2>/dev/null || true)"
+    [[ -n "$domain" ]] || { ui_err '证书域名无效，已拒绝证书重载。'; return 1; }
     ensure_nexus_user
-    if [[ -n "$domain" ]]; then
-        domain="$(validate_sni "$domain" 2>/dev/null || true)"
-        if [[ -n "$domain" ]]; then
-            local cert_dir="${NEXUS_DIR}/xray/certs/${domain}"
-            local cert="${cert_dir}/cert.pem" key="${cert_dir}/key.pem"
-            if [[ -f "$cert" && ! -L "$cert" && -e $(nx_receipt "$cert") ]] &&
-               [[ -f "$key" && ! -L "$key" && -e $(nx_receipt "$key") ]]; then
-                chown "$NEXUS_USER" "$cert" "$key" &&
-                    chmod 644 "$cert" && chmod 600 "$key" &&
-                    nx_record "$cert" && nx_record "$key" || return 1
-            fi
+
+    local cert_dir="${NEXUS_DIR}/xray/certs/${domain}"
+    local cert="${cert_dir}/cert.pem" key="${cert_dir}/key.pem"
+    local rec_cert rec_key has_rec_cert=0 has_rec_key=0
+    rec_cert=$(nx_receipt "$cert") || return 1
+    rec_key=$(nx_receipt "$key") || return 1
+    [[ -e "$rec_cert" ]] && has_rec_cert=1
+    [[ -e "$rec_key" ]] && has_rec_key=1
+
+    # Require either existing receipts (renewal) or explicit first-install marker (initial --install-cert).
+    if (( ! has_rec_cert || ! has_rec_key )); then
+        if [[ "${NEXUS_CERT_FIRST_INSTALL:-0}" == "1" && $has_rec_cert -eq 0 && $has_rec_key -eq 0 ]]; then
+            :
+        else
+            ui_warn "证书 ${domain} 缺少完整历史归属记录，已拒绝重新登记。"
+            return 1
         fi
     fi
+
+    if ! nx_cert_validate_pair "$cert" "$key" "$domain" 0; then
+        ui_warn "证书 ${domain} 格式、域名、有效期或公私钥校验失败，已保留原文件未登记。"
+        return 1
+    fi
+    if ! nx_acme_find_verified_conf "$domain" "$cert" "$key" 0 >/dev/null; then
+        ui_warn "证书 ${domain} 与本机受管 ACME 源配置不匹配，已保留外部文件未改动。"
+        return 1
+    fi
+
+    # Snapshot previous cert receipt in case the second nx_record fails.
+    local old_rec_cert=""
+    if (( has_rec_cert )); then old_rec_cert=$(<"$rec_cert"); fi
+    if ! chown "$NEXUS_USER" "$cert" "$key" || ! chmod 644 "$cert" || ! chmod 600 "$key"; then
+        ui_err "更新证书 ${domain} 权限失败。"
+        return 1
+    fi
+    if ! nx_record "$cert"; then
+        ui_err "更新证书 ${domain} 归属记录失败。"
+        return 1
+    fi
+    if ! nx_record "$key"; then
+        if (( has_rec_cert )); then
+            printf '%s\n' "$old_rec_cert" > "$rec_cert" 2>/dev/null || true
+        else
+            rm -f "$rec_cert" 2>/dev/null || true
+        fi
+        ui_err "更新密钥 ${domain} 归属记录失败，已恢复证书登记。"
+        return 1
+    fi
+
     for svc in nexus-xray nexus-singbox; do
-        if ui_service_active "$svc"; then
-            service_ctl restart "$svc" 2>/dev/null || true
+        if nx_service_uses_cert "$svc" "$cert" "$key" && ui_service_active "$svc"; then
+            if ! nx_check_service "$svc" >/dev/null 2>&1; then
+                ui_warn "服务 ${svc} 归属异常，跳过自动重载。"
+                failed=1
+                continue
+            fi
+            if ! service_ctl restart "$svc" || ! ui_service_active "$svc"; then
+                ui_err "证书 ${domain} 已更新，但重载服务 ${svc} 失败，请手动检查并重试。"
+                failed=1
+            fi
         fi
     done
+    return "$failed"
 }
 
 # Upgrade legacy acme.sh Le_ReloadCmd entries to use _reload-certs without restarting services
@@ -956,17 +1140,42 @@ nx_migrate_acme_reloadcmd() {
     return 2
 }
 
+# Detach NexusNode-managed install target & reloadcmd from an acme.sh domain conf on uninstall.
+# Only edits keys when they still match THIS NexusNode install; never touches other domains or user callbacks.
+nx_acme_detach_domain() {
+    local domain="$1" cert="$2" key="$3"
+    local acme_dir conf mode tmp
+    acme_dir=$(nx_acme_find_verified_conf "$domain" "$cert" "$key" 1 2>/dev/null) || return 0
+    conf="${acme_dir}/${domain}.conf"
+    [[ -f "$conf" && ! -L "$conf" ]] || return 0
+    mode=$(stat -c %a "$conf" 2>/dev/null || echo 600)
+    tmp=$(mktemp "${conf}.XXXXXX") || return 1
+    awk '
+        /^Le_RealFullChainPath=/ { print "Le_RealFullChainPath=\x27\x27"; next }
+        /^Le_RealKeyPath=/       { print "Le_RealKeyPath=\x27\x27"; next }
+        /^Le_ReloadCmd=/         { print "Le_ReloadCmd=\x27\x27"; next }
+        { print }
+    ' "$conf" > "$tmp" && chmod "$mode" "$tmp" 2>/dev/null && mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+}
+
 issue_acme_cert() {
     local cert_dir="$1"
     local domain="$2"
 
-    if [[ -s "${cert_dir}/cert.pem" && -s "${cert_dir}/key.pem" ]]; then
-        nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
-        if nx_owned "${cert_dir}/key.pem"; then
-            chmod 600 "${cert_dir}/key.pem" 2>/dev/null || true
+    if [[ -e "${cert_dir}/cert.pem" || -e "${cert_dir}/key.pem" ]]; then
+        if nx_cert_validate_pair "${cert_dir}/cert.pem" "${cert_dir}/key.pem" "$domain" 1; then
+            nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+            if nx_owned "${cert_dir}/key.pem"; then
+                chmod 600 "${cert_dir}/key.pem" 2>/dev/null || true
+            fi
+            ui_ok "检测到 ${domain} 已有有效的正式 CA 证书，直接复用。"
+            return 0
         fi
-        ui_ok "检测到 ${domain} 已有 Let's Encrypt 正式证书，直接复用。"
-        return 0
+        if ! nx_owned "${cert_dir}/cert.pem" || ! nx_owned "${cert_dir}/key.pem"; then
+            ui_warn "检测到 ${domain} 已有外部或不可验证的证书文件，已保留原文件未覆盖。"
+            return 1
+        fi
+        ui_warn "检测到 ${domain} 现有证书为自签、过期或无效证书，不能作为直连正式证书复用，将继续申请正式证书。"
     fi
 
     if is_port_in_use 80; then
@@ -1004,7 +1213,7 @@ issue_acme_cert() {
     ensure_nexus_user
     local reload_cmd="bash ${SCRIPT_DIR:-$NX_APP}/nexus.sh _reload-certs ${domain}"
     run_step "安装证书并配置自动续期重载" "
-        ${acme_bin} --install-cert -d ${domain} --ecc \
+        NEXUS_CERT_FIRST_INSTALL=1 ${acme_bin} --install-cert -d ${domain} --ecc \
             --fullchain-file ${cert_dir}/cert.pem \
             --key-file ${cert_dir}/key.pem \
             --reloadcmd '${reload_cmd}' &&
@@ -1041,17 +1250,40 @@ prompt_cert_for_domain() {
     local is_cf="${3:-0}"
     local domain_cert_dir="${cert_dir}/${domain}"
 
-    if [[ -s "${domain_cert_dir}/cert.pem" && -s "${domain_cert_dir}/key.pem" ]]; then
-        nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
-        if nx_owned "${domain_cert_dir}/key.pem"; then
-            chmod 600 "${domain_cert_dir}/key.pem" 2>/dev/null || true
+    if [[ -e "${domain_cert_dir}/cert.pem" || -e "${domain_cert_dir}/key.pem" ]]; then
+        if nx_cert_validate_pair "${domain_cert_dir}/cert.pem" "${domain_cert_dir}/key.pem" "$domain" 1; then
+            nx_migrate_acme_reloadcmd "$domain" 2>/dev/null || true
+            if nx_owned "${domain_cert_dir}/key.pem"; then
+                chmod 600 "${domain_cert_dir}/key.pem" 2>/dev/null || true
+            fi
+            ui_ok "检测到 ${domain} 已有有效的正式 CA 证书，直接复用。"
+            TLS_CERT_FILE="${domain_cert_dir}/cert.pem"
+            TLS_KEY_FILE="${domain_cert_dir}/key.pem"
+            TLS_INSECURE=0
+            TLS_CERT_SHA256=""
+            return 0
         fi
-        ui_ok "检测到 ${domain} 已有正式证书，直接复用。"
-        TLS_CERT_FILE="${domain_cert_dir}/cert.pem"
-        TLS_KEY_FILE="${domain_cert_dir}/key.pem"
-        TLS_INSECURE=0
-        TLS_CERT_SHA256=""
-        return 0
+        if [[ "$is_cf" -eq 1 ]]; then
+            if nx_owned "${domain_cert_dir}/cert.pem" && nx_owned "${domain_cert_dir}/key.pem" &&
+               nx_cert_validate_pair "${domain_cert_dir}/cert.pem" "${domain_cert_dir}/key.pem" "$domain" 0; then
+                ui_ok "CDN 模式：复用 ${domain} 现有有效的回源证书。"
+                TLS_CERT_FILE="${domain_cert_dir}/cert.pem"
+                TLS_KEY_FILE="${domain_cert_dir}/key.pem"
+                TLS_INSECURE=0
+                TLS_CERT_SHA256=""
+                return 0
+            fi
+            if ! nx_owned "${domain_cert_dir}/cert.pem" || ! nx_owned "${domain_cert_dir}/key.pem"; then
+                ui_warn "检测到 ${domain} 已有外部或不可验证的证书文件，已保留原文件未覆盖。"
+                return 1
+            fi
+        else
+            if ! nx_owned "${domain_cert_dir}/cert.pem" || ! nx_owned "${domain_cert_dir}/key.pem"; then
+                ui_warn "检测到 ${domain} 已有外部或不可验证的证书文件，已保留原文件未覆盖。"
+                return 1
+            fi
+            ui_warn "检测到 ${domain} 现有证书为自签、过期或无效证书，直连模式不可复用。"
+        fi
     fi
 
     if [[ "$is_cf" -eq 1 ]]; then
@@ -1136,31 +1368,77 @@ nx_apply_hop_rule() {
     esac
 }
 
+# Check if [hop_start, hop_end] overlaps any other managed hop record in this install
+nx_check_hop_overlap() {
+    local listen_port="$1" hop_start="$2" hop_end="$3"
+    local f oport oback ostart oend
+    for f in "$NX_STATE"/hop-*; do
+        [[ -e $f || -L $f ]] || continue
+        oport=${f##*-}
+        [[ "$oport" == "$listen_port" ]] && continue
+        [[ "$oport" =~ ^[1-9][0-9]{0,4}$ ]] && nx_owned "$f" && read -r oback ostart oend < "$f" || continue
+        if [[ "$ostart" =~ ^[1-9][0-9]{0,4}$ && "$oend" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            if (( 10#$hop_start <= 10#$oend && 10#$hop_end >= 10#$ostart )); then
+                ui_err "端口跳跃范围 ${hop_start}:${hop_end} 与已有节点 ${oport} (${ostart}:${oend}) 重叠，已拒绝。"
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
 # Restore verified Hysteria 2 port hopping rules on service start / reboot
 nx_restore_hops() {
     nx_load_id || return 0
-    local f port backend start end rc=0
+    local f port backend start end rc=0 sb_cfg="${SINGBOX_CFG:-$NEXUS_DIR/sing-box/config.json}"
+    local status_file="$NX_STATE/log/hops_restore.status"
+    local degraded="" has_hops=0
     for f in "$NX_STATE"/hop-*; do
         [[ -e $f || -L $f ]] || continue
+        has_hops=1
         port=${f##*-}
-        if [[ $port =~ ^[0-9]+$ ]] && nx_owned "$f" && read -r backend start end < "$f"; then
-            nx_apply_hop_rule "$port" "$backend" "$start" "$end" || rc=1
+        if [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && nx_owned "$f" && read -r backend start end < "$f"; then
+            # Re-verify port is still a hysteria2 inbound in sing-box config (if config exists)
+            if [[ -f "$sb_cfg" ]] && command -v jq >/dev/null 2>&1; then
+                if ! jq -e --argjson p "$((10#$port))" '.inbounds | type == "array" and any(.[]; .listen_port == $p and .type == "hysteria2")' "$sb_cfg" >/dev/null 2>&1; then
+                    degraded+="skip:${port}(not-hy2) "
+                    continue
+                fi
+            fi
+            if ! nx_apply_hop_rule "$port" "$backend" "$start" "$end"; then
+                degraded+="fail:${port} "
+                rc=1
+            fi
         fi
     done
+    if [[ -d "$NX_STATE/log" ]] && { (( has_hops )) || [[ -e "$status_file" ]]; }; then
+        if nx_available "$status_file" inode 2>/dev/null; then
+            (umask 077; printf '%s\n' "${degraded:-ok}" > "$status_file") && nx_record "$status_file" inode 2>/dev/null || true
+        fi
+    fi
     return "$rc"
 }
 
-# Configure Hysteria 2 UDP Port Hopping (nftables / iptables)
+# Configure Hysteria 2 UDP Port Hopping (nftables / iptables) with overlap check and rollback
 setup_hy2_port_hopping() {
     local listen_port="$1"
     local hop_range="${2:-30000:40000}"
     local hop_start="${hop_range%:*}"
     local hop_end="${hop_range#*:}"
 
-    [[ $listen_port =~ ^[0-9]+$ && $hop_range =~ ^[0-9]+:[0-9]+$ ]] || return 1
-    (( hop_start >= 1 && hop_end <= 65535 && hop_start <= hop_end )) || return 1
+    [[ $listen_port =~ ^[1-9][0-9]{0,4}$ && $hop_range =~ ^[1-9][0-9]{0,4}:[1-9][0-9]{0,4}$ ]] || return 1
+    listen_port=$((10#$listen_port)); hop_start=$((10#$hop_start)); hop_end=$((10#$hop_end))
+    (( listen_port >= 1 && listen_port <= 65535 && hop_start >= 1 && hop_end <= 65535 && hop_start <= hop_end )) || return 1
+    nx_check_hop_overlap "$listen_port" "$hop_start" "$hop_end" || return 1
+
     local record="$NX_STATE/hop-$listen_port" backend=""
-    nx_clear_hops "$listen_port" || return 1
+    local had_old=0 old_back="" old_start="" old_end=""
+    if [[ -f "$record" ]] && nx_owned "$record" && read -r old_back old_start old_end < "$record"; then
+        had_old=1
+    elif [[ -e "$record" || -L "$record" ]]; then
+        nx_available "$record" || return 1
+    fi
+
     if command -v nft >/dev/null 2>&1; then
         backend=nft
     elif command -v iptables >/dev/null 2>&1; then
@@ -1169,12 +1447,37 @@ setup_hy2_port_hopping() {
         ui_warn "未检测到 nftables/iptables，跳过 UDP 端口跳跃规则。"
         return 1
     fi
-    open_firewall_port "${hop_start}:${hop_end}" "udp"
-    if nx_apply_hop_rule "$listen_port" "$backend" "$hop_start" "$hop_end" >> "$NEXUS_LOG" 2>&1; then
-        ui_ok "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})"
-        printf '%s %s %s\n' "$backend" "$hop_start" "$hop_end" > "$record" && nx_record "$record"
-    else
-        ui_warn '端口跳跃规则下发失败，主端口仍可正常使用。'
+
+    # Keep the old receipt intact until the replacement is ready. Remove only
+    # the per-install rule, never a shared firewall permission.
+    local scratch recovery=0
+    scratch=$(umask 077 && mktemp -d "$NX_STATE/.hop.XXXXXX") || return 1
+    if ! nx_snapshot_file "$record" "$scratch/old" ||
+       ! printf '%s %s %s\n' "$backend" "$hop_start" "$hop_end" > "$scratch/new" ||
+       ! open_firewall_port "${hop_start}:${hop_end}" udp; then
+        rm -rf -- "$scratch"
         return 1
     fi
+    if (( had_old )) && ! nx_drop_hop_rule "$listen_port" "$old_back" "$old_start" "$old_end"; then
+        rm -rf -- "$scratch"
+        return 1
+    fi
+    if nx_apply_hop_rule "$listen_port" "$backend" "$hop_start" "$hop_end" >> "$NEXUS_LOG" 2>&1 &&
+       mv -f "$scratch/new" "$record" && nx_record "$record"; then
+        rm -rf -- "$scratch"
+        ui_ok "配置 Hysteria 2 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${listen_port})"
+        return 0
+    fi
+    nx_drop_hop_rule "$listen_port" "$backend" "$hop_start" "$hop_end" || recovery=1
+    nx_restore_file "$record" "$scratch/old" || recovery=1
+    if (( had_old )); then
+        nx_apply_hop_rule "$listen_port" "$old_back" "$old_start" "$old_end" >> "$NEXUS_LOG" 2>&1 || recovery=1
+    fi
+    if (( recovery )); then
+        ui_err "跳跃规则恢复不完整，请核对系统规则与记录  $scratch"
+    else
+        rm -rf -- "$scratch"
+        ui_warn '端口跳跃配置失败，已撤销本次规则变更。'
+    fi
+    return 1
 }

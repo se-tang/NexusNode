@@ -110,11 +110,17 @@ upgrade_cores() {
 manage_nodes_menu() {
     while true; do
         ui_title '节点管理'
-        local files=()
+        local files=() file_sigs=()
         if ls "${NEXUS_DIR}/links/"*.txt >/dev/null 2>&1; then
-            local idx=1
+            local idx=1 cpath csig
             for f in "${NEXUS_DIR}/links/"*.txt; do
                 files+=("$f")
+                csig=""
+                if nx_parse_link_file "$f" 2>/dev/null; then
+                    [[ "$NX_LINK_KEY" == "xray" ]] && cpath="$NEXUS_DIR/xray/config.json" || cpath="$NEXUS_DIR/sing-box/config.json"
+                    csig=$(nx_signature "$cpath" 2>/dev/null || true)
+                fi
+                file_sigs+=("$csig")
                 printf "  ${C_GREEN}%d.${C_RESET} ${C_BOLD}%s${C_RESET}\n     ${C_CYAN}%s${C_RESET}\n\n" "$idx" "$(basename "$f" .txt)" "$(cat "$f")"
                 ((idx++))
             done
@@ -146,7 +152,7 @@ manage_nodes_menu() {
                 ui_ask "输入要删除的节点编号 [1-${#files[@]}]" "1" del_idx
                 if [[ "$del_idx" =~ ^[0-9]+$ ]] && (( del_idx >= 1 && del_idx <= ${#files[@]} )); then
                     local target_file="${files[$((del_idx - 1))]}"
-                    nx_delete_node "$target_file"
+                    nx_delete_node "$target_file" "${file_sigs[$((del_idx - 1))]}"
                 else
                     ui_warn "编号无效。"
                 fi
@@ -213,15 +219,25 @@ handle_cli_args() {
 
             if [[ "$core" == "xray" ]]; then
                 mode="vision"
-                if [[ "${1:-}" =~ ^(vision|xhttp|tcp-tls|ws-tls|grpc-tls|trojan)$ ]]; then
-                    mode="$1"
-                    shift || true
+                if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
+                    if [[ "$1" =~ ^(vision|xhttp|tcp-tls|ws-tls|grpc-tls|trojan)$ ]]; then
+                        mode="$1"
+                        shift
+                    else
+                        ui_err "未知 Xray 协议: ${1} (可选: vision | xhttp | tcp-tls | ws-tls | grpc-tls | trojan)"
+                        return 1
+                    fi
                 fi
             elif [[ "$core" == "singbox" ]]; then
                 mode="hy2"
-                if [[ "${1:-}" =~ ^(reality|hy2|tuic|anytls|ss2022|mixed)$ ]]; then
-                    mode="$1"
-                    shift || true
+                if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
+                    if [[ "$1" =~ ^(reality|hy2|tuic|anytls|ss2022|mixed)$ ]]; then
+                        mode="$1"
+                        shift
+                    else
+                        ui_err "未知 sing-box 协议: ${1} (可选: reality | hy2 | tuic | anytls | ss2022 | mixed)"
+                        return 1
+                    fi
                 fi
             elif [[ "$core" == "hy2" || "$core" == "hysteria2" ]]; then
                 core="singbox"
@@ -229,36 +245,63 @@ handle_cli_args() {
                 hop="30000:40000"
             else
                 ui_err "未知核心或协议: ${core} (可选: xray | singbox | hy2)"
-                exit 1
+                return 1
             fi
 
             while [[ $# -gt 0 ]]; do
                 case "$1" in
-                    --port)       port="${2:-}"; shift 2 ;;
-                    --sni)        sni="${2:-}"; shift 2 ;;
-                    --sni-mode)   sni_mode="${2:-}"; shift 2 ;;
-                    --sni-region) sni_region="${2:-}"; shift 2 ;;
-                    --hop)        hop="${2:-}"; shift 2 ;;
-                    *) shift ;;
+                    --port|--sni|--sni-mode|--sni-region|--hop)
+                        if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
+                            ui_err "选项 ${1} 缺少有效参数值。"
+                            return 1
+                        fi
+                        case "$1" in
+                            --port)       port="$2" ;;
+                            --sni)        sni="$2" ;;
+                            --sni-mode)   sni_mode="$2" ;;
+                            --sni-region) sni_region="$2" ;;
+                            --hop)        hop="$2" ;;
+                        esac
+                        shift 2
+                        ;;
+                    *)
+                        ui_err "未知或多余参数: $1"
+                        return 1
+                        ;;
                 esac
             done
+
+            if [[ -n "$port" ]]; then
+                if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+                    ui_err "无效 --port: ${port} (须为 1-65535 十进制整数)"
+                    return 1
+                fi
+            fi
+            if [[ -n "$hop" && "$mode" != "hy2" ]]; then
+                ui_err "选项 --hop 仅适用于 Hysteria 2 (hy2) 协议。"
+                return 1
+            fi
+            if [[ "$core" == "xray" && "$mode" =~ ^(tcp-tls|ws-tls|grpc-tls|trojan)$ && -z "$sni" ]]; then
+                ui_err "非交互部署 ${mode} 必须通过 --sni 指定自有域名。"
+                return 1
+            fi
 
             if [[ -n "$sni_mode" ]]; then
                 if ! valid_sni_mode "$sni_mode"; then
                     ui_err "无效 --sni-mode: ${sni_mode} (可选: auto | edu | neighbor)"
-                    exit 1
+                    return 1
                 fi
                 export NEXUS_SNI_MODE="$sni_mode"
             fi
             if [[ -n "$sni_region" ]]; then
                 if ! valid_sni_region "$sni_region"; then
                     ui_err "无效 --sni-region: ${sni_region} (可选: auto | hk | jp | sg | tw | kr | us | eu | au | global | all)"
-                    exit 1
+                    return 1
                 fi
                 export NEXUS_SNI_REGION="$sni_region"
             fi
 
-            install_base_deps
+            install_base_deps || return 1
             if [[ "$core" == "xray" ]]; then
                 deploy_xray_node "$mode" "$port" "$sni"
             else
@@ -266,15 +309,23 @@ handle_cli_args() {
             fi
             ;;
         warp)
-            install_base_deps
-            if [[ "${1:-}" == "disable" ]]; then
-                disable_warp_outbound
-            else
-                install_warp_outbound
-            fi
+            case "${1:-}" in
+                ""|enable|on|start)
+                    install_base_deps || return 1
+                    install_warp_outbound
+                    ;;
+                disable|off|stop)
+                    install_base_deps || return 1
+                    disable_warp_outbound
+                    ;;
+                *)
+                    ui_err "未知 warp 动作: ${1} (可选: enable | disable)"
+                    return 1
+                    ;;
+            esac
             ;;
         socks)
-            install_base_deps
+            install_base_deps || return 1
             if [[ "${1:-}" == "off" || "${1:-}" == "disable" ]]; then
                 disable_socks_outbound
             elif [[ "${1:-}" == "set" ]]; then
@@ -293,7 +344,7 @@ handle_cli_args() {
             ;;
         tune) nx_tune "${1:-}" ;;
         upgrade)
-            install_base_deps
+            install_base_deps || return 1
             upgrade_cores "${1:-all}"
             ;;
         links)
@@ -311,7 +362,7 @@ handle_cli_args() {
         *)
             ui_err "未知子命令: $subcmd"
             print_cli_help
-            exit 1
+            return 1
             ;;
     esac
 }

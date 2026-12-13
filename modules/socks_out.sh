@@ -5,16 +5,87 @@
 
 SOCKS_CONF="${NEXUS_DIR}/socks_outbound.conf"
 
+_nx_unescape_bash_q() {
+    local s="$1" out="" i=0 n=${#1} ch
+    if [[ "$s" == \'*\' && $n -ge 2 ]]; then
+        printf '%s' "${s:1:n-2}"
+        return
+    elif [[ "$s" == \"*\" && $n -ge 2 ]]; then
+        s="${s:1:n-2}"
+        n=${#s}
+    fi
+    while (( i < n )); do
+        ch="${s:i:1}"
+        if [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+            (( i++ ))
+            out+="${s:i:1}"
+        else
+            out+="$ch"
+        fi
+        (( i++ ))
+    done
+    printf '%s' "$out"
+}
+
 load_socks_outbound() {
     SOCKS_OUT_HOST=""
     SOCKS_OUT_PORT=""
     SOCKS_OUT_USER=""
     SOCKS_OUT_PASS=""
     SOCKS_OUT_SCOPE=""
-    [[ -f "$SOCKS_CONF" ]] && source "$SOCKS_CONF" 2>/dev/null || true
+    SOCKS_OUT_STATE="none"
+    [[ -e "$SOCKS_CONF" || -L "$SOCKS_CONF" ]] || return 0
+    if [[ ! -f "$SOCKS_CONF" || -L "$SOCKS_CONF" ]] || ! nx_owned "$SOCKS_CONF" 2>/dev/null; then
+        SOCKS_OUT_STATE="untrusted"
+        return 0
+    fi
+    # Structured JSON format (lossless for spaces, quotes, backslashes, UTF-8)
+    if grep -q '^[[:space:]]*{' "$SOCKS_CONF" 2>/dev/null; then
+        if command -v jq >/dev/null 2>&1 && jq -e 'type == "object" and (.host | type == "string")' "$SOCKS_CONF" >/dev/null 2>&1; then
+            {
+                IFS= read -r -d '' SOCKS_OUT_HOST &&
+                IFS= read -r -d '' SOCKS_OUT_PORT &&
+                IFS= read -r -d '' SOCKS_OUT_USER &&
+                IFS= read -r -d '' SOCKS_OUT_PASS &&
+                IFS= read -r -d '' SOCKS_OUT_SCOPE
+            } < <(jq -j '[(.host // ""), ((.port // "") | tostring), (.user // ""), (.pass // ""), (.scope // "")] | map(. + "\u0000") | add' "$SOCKS_CONF" 2>/dev/null) || {
+                SOCKS_OUT_STATE="untrusted"; SOCKS_OUT_HOST=""; SOCKS_OUT_PORT=""; SOCKS_OUT_SCOPE=""; return 0
+            }
+        else
+            SOCKS_OUT_STATE="untrusted"
+            return 0
+        fi
+    else
+        # Legacy key=value format compatibility (supports printf %q backslash escapes & quotes)
+        local line key val
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            [[ "$line" == *=* ]] || { SOCKS_OUT_STATE="untrusted"; SOCKS_OUT_HOST=""; SOCKS_OUT_PORT=""; SOCKS_OUT_SCOPE=""; return 0; }
+            key="${line%%=*}"
+            val=$(_nx_unescape_bash_q "${line#*=}")
+            case "$key" in
+                SOCKS_OUT_HOST)  SOCKS_OUT_HOST="$val" ;;
+                SOCKS_OUT_PORT)  SOCKS_OUT_PORT="$val" ;;
+                SOCKS_OUT_USER)  SOCKS_OUT_USER="$val" ;;
+                SOCKS_OUT_PASS)  SOCKS_OUT_PASS="$val" ;;
+                SOCKS_OUT_SCOPE) SOCKS_OUT_SCOPE="$val" ;;
+                *) SOCKS_OUT_STATE="untrusted"; SOCKS_OUT_HOST=""; SOCKS_OUT_PORT=""; SOCKS_OUT_SCOPE=""; return 0 ;;
+            esac
+        done < "$SOCKS_CONF"
+    fi
+    if [[ -n "$SOCKS_OUT_HOST" && "$SOCKS_OUT_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$SOCKS_OUT_PORT <= 65535 )); then
+        SOCKS_OUT_STATE="valid"
+    else
+        SOCKS_OUT_STATE="untrusted"
+        SOCKS_OUT_HOST=""
+        SOCKS_OUT_PORT=""
+        SOCKS_OUT_SCOPE=""
+    fi
 }
 
 is_socks_out_enabled_for() {
+    [[ "${SOCKS_IGNORE:-0}" == "1" ]] && return 1
     local core="$1" # xray | singbox
     load_socks_outbound
     [[ -z "$SOCKS_OUT_HOST" || -z "$SOCKS_OUT_PORT" ]] && return 1
@@ -48,7 +119,7 @@ parse_socks5_input() {
     raw="${raw%%\?*}"
 
     local host="" port="" user="" pass=""
-    if [[ "$raw" =~ ^socks(5h?|4a?)?:// ]]; then
+    if [[ "$raw" =~ ^socks(5h?)?:// ]]; then
         local body="${raw#*://}"
         body="${body%%/*}"
         if [[ "$body" == *@* ]]; then
@@ -69,6 +140,9 @@ parse_socks5_input() {
             host="${BASH_REMATCH[1]}"
             port="${BASH_REMATCH[2]}"
         fi
+    elif [[ "$raw" =~ ^[a-zA-Z0-9+.-]+:// ]]; then
+        # Reject unsupported schemes like socks4://, socks4a://, http://
+        return 1
     elif [[ "$raw" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
@@ -214,6 +288,7 @@ build_singbox_routing_json() {
 }
 
 apply_all_routing() {
+    if (( NX_LOCK_HELD == 0 )); then nx_with_lock apply_all_routing "$@"; return $?; fi
     local xray_cfg="${NEXUS_DIR}/xray/config.json"
     local sb_cfg="${NEXUS_DIR}/sing-box/config.json"
     if ! command -v jq >/dev/null 2>&1; then
@@ -224,84 +299,156 @@ apply_all_routing() {
         return 0
     fi
 
-    local failed=0
-    if [[ -f "$xray_cfg" ]]; then
-        if ! nx_owned "$xray_cfg"; then
-            ui_warn "Xray 配置归属校验失败，已跳过路由热更新并保留原文件: ${xray_cfg}"
-            failed=1
-        else
-            local patch tmp_dir tmp_x
-            patch=$(build_xray_routing_json)
-            tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/xray/.tmp.XXXXXX") || return 1
-            tmp_x="${tmp_dir}/config.json"
-            if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
-                (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$xray_cfg" > "$tmp_x" 2>/dev/null)
-            else
-                (umask 077; jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$xray_cfg" > "$tmp_x" 2>/dev/null)
-            fi
-            if [[ -s "$tmp_x" ]] && "${NEXUS_BIN}/xray" run -test -c "$tmp_x" >/dev/null 2>&1; then
-                ensure_nexus_user
-                chown "${NEXUS_USER}" "$tmp_x" 2>/dev/null || true
-                chmod 600 "$tmp_x"
-                if mv -f "$tmp_x" "$xray_cfg" && nx_record "$xray_cfg"; then
-                    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                    if service_ctl restart nexus-xray >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-xray; then
-                        ui_ok "已同步更新 Xray 节点出口路由"
-                    else
-                        ui_err "Xray 路由配置已写入，但服务重启失败，请检查日志。"
-                        failed=1
-                    fi
-                else
-                    rm -rf -- "$tmp_dir"
-                    failed=1
-                fi
-            else
-                rm -rf -- "$tmp_dir"
-                ui_warn "Xray 配置热更新校验失败，已保留原配置 ${xray_cfg}"
-                failed=1
-            fi
-        fi
+    local work=""
+    work=$(umask 077 && mktemp -d "${NX_STATE:-/tmp}/routing.XXXXXX") || return 1
+    local -a cores=()
+    [[ -f "$xray_cfg" ]] && cores+=("xray")
+    [[ -f "$sb_cfg" ]] && cores+=("singbox")
+    if (( ${#cores[@]} == 0 )); then
+        rm -rf -- "$work"
+        return 0
     fi
 
-    if [[ -f "$sb_cfg" ]]; then
-        if ! nx_owned "$sb_cfg"; then
-            ui_warn "sing-box 配置归属校验失败，已跳过路由热更新并保留原文件: ${sb_cfg}"
-            failed=1
-        else
-            local patch tmp_dir tmp_s
-            patch=$(build_singbox_routing_json)
-            tmp_dir=$(umask 077 && mktemp -d "${NEXUS_DIR}/sing-box/.tmp.XXXXXX") || return 1
-            tmp_s="${tmp_dir}/config.json"
-            (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$sb_cfg" > "$tmp_s" 2>/dev/null)
-            if [[ -s "$tmp_s" ]] && "${NEXUS_BIN}/sing-box" check -c "$tmp_s" >/dev/null 2>&1; then
-                ensure_nexus_user
-                chown "${NEXUS_USER}" "$tmp_s" 2>/dev/null || true
-                chmod 600 "$tmp_s"
-                if mv -f "$tmp_s" "$sb_cfg" && nx_record "$sb_cfg"; then
-                    rmdir "$tmp_dir" 2>/dev/null || rm -rf -- "$tmp_dir"
-                    if service_ctl restart nexus-singbox >/dev/null 2>&1 && sleep 1 && ui_service_active nexus-singbox; then
-                        ui_ok "已同步更新 sing-box 节点出口路由"
-                    else
-                        ui_err "sing-box 路由配置已写入，但服务重启失败，请检查日志。"
-                        failed=1
-                    fi
-                else
-                    rm -rf -- "$tmp_dir"
-                    failed=1
-                fi
+    # Phase 1: Prepare & validate ALL existing cores BEFORE mutating ANY live file or service.
+    local core cfg bin patch cand cur_norm cand_norm
+    local -A changed=() was_active=() cfg_path=() svc_name=()
+    cfg_path[xray]="$xray_cfg"; svc_name[xray]="nexus-xray"
+    cfg_path[singbox]="$sb_cfg"; svc_name[singbox]="nexus-singbox"
+
+    ensure_nexus_user
+    for core in "${cores[@]}"; do
+        cfg="${cfg_path[$core]}"
+        if ! nx_owned "$cfg"; then
+            ui_warn "${core} 配置归属校验失败，已取消路由热更新并保留原文件: ${cfg}"
+            rm -rf -- "$work"
+            return 1
+        fi
+        cand="$work/${core}_new.json"
+        if [[ "$core" == "xray" ]]; then
+            patch=$(build_xray_routing_json)
+            if echo "$patch" | jq -e '.routing' >/dev/null 2>&1; then
+                (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .routing = $p.routing' "$cfg" > "$cand" 2>/dev/null)
             else
-                rm -rf -- "$tmp_dir"
-                ui_warn "sing-box 配置热更新校验失败，已保留原配置 ${sb_cfg}"
-                failed=1
+                (umask 077; jq --argjson p "$patch" 'del(.routing) | .outbounds = $p.outbounds' "$cfg" > "$cand" 2>/dev/null)
+            fi
+        else
+            patch=$(build_singbox_routing_json)
+            (umask 077; jq --argjson p "$patch" '.outbounds = $p.outbounds | .route = $p.route' "$cfg" > "$cand" 2>/dev/null)
+        fi
+        if [[ ! -s "$cand" ]]; then
+            ui_warn "${core} 候选路由配置生成失败，已取消操作并保留原配置。"
+            rm -rf -- "$work"
+            return 1
+        fi
+        cur_norm=$(jq -S . "$cfg" 2>/dev/null || true)
+        cand_norm=$(jq -S . "$cand" 2>/dev/null || true)
+        if [[ -n "$cur_norm" && "$cur_norm" == "$cand_norm" ]]; then
+            changed[$core]=0
+            continue
+        fi
+        # Validate candidate with core binary
+        if [[ "$core" == "xray" ]]; then
+            if ! "${NEXUS_BIN}/xray" run -test -c "$cand" >/dev/null 2>&1; then
+                ui_warn "Xray 配置热更新校验失败，已取消操作并保留原配置。"
+                rm -rf -- "$work"
+                return 1
+            fi
+        else
+            if ! "${NEXUS_BIN}/sing-box" check -c "$cand" >/dev/null 2>&1; then
+                ui_warn "sing-box 配置热更新校验失败，已取消操作并保留原配置。"
+                rm -rf -- "$work"
+                return 1
             fi
         fi
+        if ! chown "${NEXUS_USER}" "$cand" || ! chmod 600 "$cand"; then
+            ui_err "设置 ${core} 候选配置权限失败，已取消操作。"
+            rm -rf -- "$work"
+            return 1
+        fi
+        cp -a "$cfg" "$work/${core}_old.json" || { rm -rf -- "$work"; return 1; }
+        ln "$cfg" "$work/${core}_old.hl" 2>/dev/null || true
+        local old_rec
+        old_rec=$(nx_receipt "$cfg" 2>/dev/null || true)
+        [[ -n "$old_rec" && -f "$old_rec" ]] && ln "$old_rec" "$work/${core}_old.rec" 2>/dev/null || true
+        ui_service_active "${svc_name[$core]}" && was_active[$core]=1 || was_active[$core]=0
+        changed[$core]=1
+    done
+
+    # Phase 2: Commit changed configs atomically and restart ONLY changed & originally-running services.
+    local -a committed=()
+    local failed=0
+    for core in "${cores[@]}"; do
+        (( ${changed[$core]:-0} )) || continue
+        cfg="${cfg_path[$core]}"
+        local stage="${cfg}.route.$$"
+        if ! cp -a "$work/${core}_new.json" "$stage" || ! mv -f "$stage" "$cfg"; then
+            rm -f -- "$stage"
+            failed=1
+            break
+        fi
+        # Record immediately once live file was replaced so a subsequent nx_record failure ALSO triggers rollback!
+        committed+=("$core")
+        if ! nx_record "$cfg"; then
+            failed=1
+            break
+        fi
+    done
+
+    if (( ! failed )); then
+        for core in "${committed[@]}"; do
+            if (( ${was_active[$core]:-0} )); then
+                if ! service_ctl restart "${svc_name[$core]}" >/dev/null 2>&1 || ! ui_service_active "${svc_name[$core]}"; then
+                    ui_err "${core} 路由配置已写入，但服务重启失败，正在回退全部变更。"
+                    failed=1
+                    break
+                fi
+                ui_ok "已同步更新 ${core} 节点出口路由"
+            fi
+        done
     fi
-    return "$failed"
+
+    if (( failed )); then
+        for core in "${committed[@]}"; do
+            cfg="${cfg_path[$core]}"
+            local c_rec
+            c_rec=$(nx_receipt "$cfg" 2>/dev/null || true)
+            if [[ -f "$work/${core}_old.hl" && -n "$c_rec" && -f "$work/${core}_old.rec" ]]; then
+                mv -f "$work/${core}_old.hl" "$cfg" && mv -f "$work/${core}_old.rec" "$c_rec" || true
+            else
+                local rb="${cfg}.rb.$$"
+                cp -a "$work/${core}_old.json" "$rb" && chown "${NEXUS_USER}" "$rb" && chmod 600 "$rb" && mv -f "$rb" "$cfg" && nx_record "$cfg" || rm -f -- "$rb"
+            fi
+            if (( ${was_active[$core]:-0} )) && nx_owned "$cfg"; then
+                service_ctl restart "${svc_name[$core]}" >/dev/null 2>&1 || true
+            fi
+        done
+        rm -rf -- "$work"
+        return 1
+    fi
+
+    rm -rf -- "$work"
+    return 0
+}
+
+_nx_validate_cli_scope_exists() {
+    local scope="$1" cfg field
+    if [[ "$scope" == xray-* ]]; then
+        cfg="${NEXUS_DIR}/xray/config.json"
+        [[ -f "$cfg" ]] && nx_owned "$cfg" && command -v jq >/dev/null 2>&1 &&
+            jq -e --arg tag "$scope" '.inbounds | type == "array" and (map(select(.tag == $tag)) | length) == 1' "$cfg" >/dev/null 2>&1
+    elif [[ "$scope" == sb-* ]]; then
+        cfg="${NEXUS_DIR}/sing-box/config.json"
+        [[ -f "$cfg" ]] && nx_owned "$cfg" && command -v jq >/dev/null 2>&1 &&
+            jq -e --arg tag "$scope" '.inbounds | type == "array" and (map(select(.tag == $tag)) | length) == 1' "$cfg" >/dev/null 2>&1
+    else
+        return 0
+    fi
 }
 
 configure_socks_outbound() {
     local raw_input="${1:-}"
     local scope_arg="${2:-}"
+    nx_with_lock true || return 1
 
     load_socks_outbound
     if [[ -n "$SOCKS_OUT_HOST" ]]; then
@@ -335,15 +482,12 @@ configure_socks_outbound() {
         elif [[ "$pick" == "xray" || "$pick" == "singbox" ]]; then
             scope="$pick"
         elif [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#files[@]} )); then
-            local bname
-            bname="$(basename "${files[$((pick - 1))]}" .txt)"
-            if [[ "$bname" =~ ^xray_([a-z0-9-]+)_([0-9]+)$ ]]; then
-                scope="xray-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
-            elif [[ "$bname" =~ ^singbox_([a-z0-9-]+)_([0-9]+)$ ]]; then
-                scope="sb-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
-            else
-                scope="all"
+            local picked="${files[$((pick - 1))]}"
+            if ! nx_verify_node_link "$picked"; then
+                ui_err "所选节点链接无效或与当前配置不匹配，已取消操作。"
+                return 1
             fi
+            scope="$NX_LINK_TAG"
         else
             ui_err "无效编号。"
             return 1
@@ -351,26 +495,75 @@ configure_socks_outbound() {
     elif [[ ! "$scope" =~ ^(all|xray|singbox|(xray|sb)-[a-z0-9-]+-[0-9]+)$ ]]; then
         ui_err "无效的作用范围: ${scope}"
         return 1
+    elif [[ "$scope" == xray-* || "$scope" == sb-* ]]; then
+        if ! _nx_validate_cli_scope_exists "$scope"; then
+            ui_err "指定节点 ${scope} 不存在于当前受管配置中，已取消操作。"
+            return 1
+        fi
     fi
 
+    nx_with_lock _commit_socks_outbound "$PARSED_SOCKS_HOST" "$PARSED_SOCKS_PORT" "$PARSED_SOCKS_USER" "$PARSED_SOCKS_PASS" "$scope"
+}
+
+_commit_socks_outbound() {
+    local host="$1" port="$2" user="$3" pass="$4" scope="$5"
     nx_available "$SOCKS_CONF" || return 1
-    cat > "$SOCKS_CONF" <<EOF
-SOCKS_OUT_HOST=$(printf '%q' "$PARSED_SOCKS_HOST")
-SOCKS_OUT_PORT=$(printf '%q' "$PARSED_SOCKS_PORT")
-SOCKS_OUT_USER=$(printf '%q' "$PARSED_SOCKS_USER")
-SOCKS_OUT_PASS=$(printf '%q' "$PARSED_SOCKS_PASS")
+    local work tmp_conf
+    work=$(umask 077 && mktemp -d "${SOCKS_CONF}.tx.XXXXXX") || return 1
+    nx_snapshot_file "$SOCKS_CONF" "$work/old" || { rm -rf -- "$work"; return 1; }
+    tmp_conf="$work/new"
+    if command -v jq >/dev/null 2>&1; then
+        if ! jq -n --arg h "$host" --argjson p "$((10#$port))" --arg u "$user" --arg pw "$pass" --arg s "$scope" \
+            '{host:$h, port:$p, user:$u, pass:$pw, scope:$s}' > "$tmp_conf"; then
+            rm -rf -- "$work"
+            return 1
+        fi
+    else
+        cat > "$tmp_conf" <<EOF || { rm -rf -- "$work"; return 1; }
+SOCKS_OUT_HOST=$(printf '%q' "$host")
+SOCKS_OUT_PORT=$(printf '%q' "$port")
+SOCKS_OUT_USER=$(printf '%q' "$user")
+SOCKS_OUT_PASS=$(printf '%q' "$pass")
 SOCKS_OUT_SCOPE=$(printf '%q' "$scope")
 EOF
-    chmod 600 "$SOCKS_CONF" && nx_record "$SOCKS_CONF" || return 1
-    ui_ok "已保存 SOCKS5 出口: ${PARSED_SOCKS_HOST}:${PARSED_SOCKS_PORT} (作用范围: ${scope})"
-    apply_all_routing
+    fi
+    if ! chmod 600 "$tmp_conf" || ! mv -f "$tmp_conf" "$SOCKS_CONF"; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if ! nx_record "$SOCKS_CONF" || ! apply_all_routing; then
+        if ! nx_restore_file "$SOCKS_CONF" "$work/old"; then
+            ui_err "SOCKS5 出口恢复失败，已保留恢复文件  $work"
+            return 1
+        fi
+        rm -rf -- "$work"
+        ui_err "应用 SOCKS5 路由失败，已恢复原有出口设置。"
+        return 1
+    fi
+    rm -rf -- "$work"
+    ui_ok "已保存 SOCKS5 出口: ${host}:${port} (作用范围: ${scope})"
 }
 
 disable_socks_outbound() {
-    nx_remove "$SOCKS_CONF" || return 1
-    if ! apply_all_routing; then
-        ui_err "已清除 SOCKS5 出口配置，但部分节点路由同步失败，请检查日志。"
+    if (( NX_LOCK_HELD == 0 )); then nx_with_lock disable_socks_outbound "$@"; return $?; fi
+    nx_available "$SOCKS_CONF" || return 1
+    local had_old=0 old_bak=""
+    if [[ -f "$SOCKS_CONF" ]]; then
+        had_old=1
+        old_bak=$(mktemp "${SOCKS_CONF}.bak.XXXXXX") || return 1
+        cp -a "$SOCKS_CONF" "$old_bak" || { rm -f "$old_bak"; return 1; }
+    fi
+    if ! nx_remove "$SOCKS_CONF"; then
+        rm -f "$old_bak"
         return 1
     fi
+    if ! apply_all_routing; then
+        if (( had_old )); then
+            mv -f "$old_bak" "$SOCKS_CONF" && chmod 600 "$SOCKS_CONF" && nx_record "$SOCKS_CONF" || true
+        fi
+        ui_err "路由同步失败，已恢复原有 SOCKS5 出口配置，请检查日志。"
+        return 1
+    fi
+    rm -f "$old_bak"
     ui_ok "已清除 SOCKS5 出口配置。"
 }
