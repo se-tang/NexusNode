@@ -372,11 +372,65 @@ nx_service_cmd() {
     esac
 }
 
+# The one place that decides a process state: 0 running, 1 gone, 2 zombie, 3 unknown
+# (invalid pid, or /proc/<pid> exists but its state cannot be read).
+nx_pid_state() {
+    local stat=''
+    [[ $1 =~ ^[1-9][0-9]+$ ]] || return 3
+    [[ -e /proc/$1 ]] || return 1
+    # Read in the current shell: a command substitution subshell would run inherited
+    # ERR traps when the process exits between polls and /proc/<pid> disappears.
+    if ! { IFS= read -r stat < "/proc/$1/stat" || [[ -n $stat ]]; } 2>/dev/null; then
+        [[ -e /proc/$1 ]] && return 3
+        return 1
+    fi
+    stat=${stat##*) }
+    case ${stat%% *} in
+        Z|X) return 2 ;;
+        '') return 3 ;;
+    esac
+    return 0
+}
+
+nx_pid_alive() { nx_pid_state "$1"; }
+
+# Confirmed to no longer run: gone, or a zombie nobody reaped (common in containers
+# without an init). An unreadable state is never taken as "exited".
+nx_pid_exited() {
+    local s=0
+    nx_pid_state "$1" || s=$?
+    (( s == 1 || s == 2 ))
+}
+
+nx_pid_uid() {
+    local key real _
+    while read -r key real _; do
+        [[ $key == Uid: ]] && { printf '%s' "$real"; return 0; }
+    done < "/proc/$1/status"
+    return 1
+}
+
 nx_pid_matches() {
-    local pid=$1 cmd args
+    local pid=$1 cmd args exe uid
     [[ $pid =~ ^[1-9][0-9]+$ ]] && cmd=$(nx_service_cmd "$2") || return 1
-    [[ $(readlink "/proc/$pid/exe") == "${cmd%% *}" ]] && nx_owned "${cmd%% *}" || return 1
-    args=$(tr '\0' ' ' < "/proc/$pid/cmdline") && [[ $args == "$cmd " ]]
+    nx_pid_alive "$pid" && nx_owned "${cmd%% *}" || return 1
+    # Never let a read fail inside a subshell (the process may exit at any moment);
+    # an empty result is treated as "not ours" / "exe unreadable" exactly as before.
+    args=$( { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || :) && [[ $args == "$cmd " ]] || return 1
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || :)
+    if [[ -n $exe ]]; then
+        # A binary replaced on disk while running (e.g. re-enabling WARP) reads as "<path> (deleted)".
+        [[ ${exe% (deleted)} == "${cmd%% *}" ]]
+        return
+    fi
+    # Without CAP_SYS_PTRACE (e.g. Podman/Docker containers) root cannot read the exe link
+    # of a process owned by another user. Fall back to evidence that stays readable: the
+    # exact cmdline above, the dedicated service account and, on systemd, the unit's cgroup.
+    [[ -n ${NEXUS_USER:-} ]] && uid=$(id -u "$NEXUS_USER" 2>/dev/null) || return 1
+    [[ $(nx_pid_uid "$pid" 2>/dev/null || :) == "$uid" ]] || return 1
+    if [[ ${INIT_SYSTEM:-} == systemd ]]; then
+        grep -Eq "^[0-9]+:[^:]*:(/.*)?/$2\\.service\$" "/proc/$pid/cgroup" || return 1
+    fi
 }
 
 # Check the live manager too. A local unit can be shadowed, modified or
@@ -415,8 +469,10 @@ nx_check_service() {
             if [[ -f $file ]] && read -r pid < "$file"; then
                 if nx_pid_matches "$pid" "$svc"; then
                     :
-                elif [[ ! -d $NX_RUN/openrc && $pid =~ ^[1-9][0-9]+$ && ! -e /proc/$pid ]]; then
-                    if [[ $mode != check ]]; then rm -f "$file" || return 1; fi
+                elif nx_pid_exited "$pid"; then
+                    # A crashed process leaves a stale pidfile. OpenRC still tracks it and
+                    # clears it on stop/restart, so only background mode removes it here.
+                    if [[ ! -d $NX_RUN/openrc && $mode != check ]]; then rm -f "$file" || return 1; fi
                 else
                     return 1
                 fi
@@ -433,16 +489,66 @@ nx_guard_service() {
     nx_check_service "$@" || { ui_warn "无法确认服务归属，已跳过  $1"; return 1; }
 }
 
+# True only when the pidfile names a process that no longer runs.
+nx_pidfile_stale() {
+    local pid
+    [[ -f $1 && ! -L $1 ]] && read -r pid < "$1" && nx_pid_exited "$pid"
+}
+
+# A transaction that could not fully undo itself keeps its work directory for manual
+# recovery. Registering it lets nx rm / uninstall recognise it as ours and clear it;
+# an unregistered leftover still stops uninstall for the operator to review.
+nx_keep_recovery() {
+    nx_record "$1" dir 2>/dev/null || ui_warn "恢复记录未能登记，卸载前需人工处理  $1"
+}
+
+# Registered recovery directories: one core's, or all of them. A failed node delete
+# (delete.*) is deliberately not listed: uninstall stops on it for the operator.
+nx_recovery_dirs() {
+    local d socks=${SOCKS_CONF:-$NEXUS_DIR/socks_outbound.conf}
+    local -a found=()
+    case ${1:-all} in
+        xray) found=("$NEXUS_DIR"/xray/.tx.*) ;;
+        singbox) found=("$NEXUS_DIR"/sing-box/.tx.*) ;;
+        *) found=("$NEXUS_DIR"/{xray,sing-box}/.tx.* "$NX_STATE"/routing.* "$socks".tx.*) ;;
+    esac
+    for d in "${found[@]}"; do
+        [[ -d $d && ! -L $d ]] && nx_owned "$d" dir && printf '%s\n' "$d"
+    done
+    return 0
+}
+
+# Removing a core or the whole install also removes the backups of what is being removed.
+nx_clear_recovery() {
+    local d failed=0
+    while IFS= read -r d; do
+        [[ -n $d ]] || continue
+        ui_warn "清理本程序保留的恢复记录  $d"
+        rm -rf -- "$d" && nx_remove "$d" || failed=1
+    done < <(nx_recovery_dirs "${1:-all}")
+    return "$failed"
+}
+
+# A process that died leaves its pidfile (and on OpenRC a "crashed" state) behind,
+# which blocks every later start or deploy. Reset it only while the recorded pid is dead.
+nx_clear_crashed_service() {
+    local svc=$1 file="$NX_RUN/$1-$NX_ID.pid"
+    [[ -e $file || -L $file ]] || return 0
+    nx_pidfile_stale "$file" || return 1
+    if [[ -d $NX_RUN/openrc ]]; then rc-service "$svc" zap >/dev/null 2>&1 || return 1; fi
+    rm -f -- "$file" && [[ ! -e $file ]]
+}
+
 nx_background() {
     local action=$1 svc=$2 pidfile="$NX_RUN/$2-$NX_ID.pid" pid cmd i
     if [[ -f $pidfile ]]; then
         read -r pid < "$pidfile" || return 1
-        if [[ $pid =~ ^[1-9][0-9]+$ && ! -e /proc/$pid ]]; then
+        if nx_pid_exited "$pid"; then
             rm -f "$pidfile" || return 1
         else
             nx_pid_matches "$pid" "$svc" && kill -TERM "$pid" || return 1
-            for i in {1..50}; do [[ -e /proc/$pid/exe ]] || break; sleep 0.1; done
-            [[ ! -e /proc/$pid/exe ]] && rm -f "$pidfile" || return 1
+            for i in {1..50}; do nx_pid_exited "$pid" && break; sleep 0.1; done
+            nx_pid_exited "$pid" && rm -f "$pidfile" || return 1
         fi
     fi
     if [[ $action != stop ]]; then
@@ -461,7 +567,7 @@ nx_background() {
         read -r pid < "$pidfile" || return 1
         sleep 1
         if ! nx_pid_matches "$pid" "$svc"; then
-            kill -0 "$pid" 2>/dev/null || rm -f "$pidfile"
+            if nx_pid_exited "$pid"; then rm -f "$pidfile"; fi
             return 1
         fi
     fi

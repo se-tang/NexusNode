@@ -365,11 +365,11 @@ apply_all_routing() {
             rm -rf -- "$work"
             return 1
         fi
-        cp -a "$cfg" "$work/${core}_old.json" || { rm -rf -- "$work"; return 1; }
-        ln "$cfg" "$work/${core}_old.hl" 2>/dev/null || true
-        local old_rec
-        old_rec=$(nx_receipt "$cfg" 2>/dev/null || true)
-        [[ -n "$old_rec" && -f "$old_rec" ]] && ln "$old_rec" "$work/${core}_old.rec" 2>/dev/null || true
+        # A plain copy for comparison, plus the verified snapshot (inode/copy + receipt) used to restore.
+        if ! cp -a "$cfg" "$work/${core}_old.json" || ! nx_snapshot_file "$cfg" "$work/${core}_old"; then
+            rm -rf -- "$work"
+            return 1
+        fi
         ui_service_active "${svc_name[$core]}" && was_active[$core]=1 || was_active[$core]=0
         changed[$core]=1
     done
@@ -397,7 +397,7 @@ apply_all_routing() {
     if (( ! failed )); then
         for core in "${committed[@]}"; do
             if (( ${was_active[$core]:-0} )); then
-                if ! service_ctl restart "${svc_name[$core]}" >/dev/null 2>&1 || ! ui_service_active "${svc_name[$core]}"; then
+                if ! nx_restart_verified "${svc_name[$core]}" >/dev/null 2>&1; then
                     ui_err "${core} 路由配置已写入，但服务重启失败，正在回退全部变更。"
                     failed=1
                     break
@@ -408,20 +408,30 @@ apply_all_routing() {
     fi
 
     if (( failed )); then
+        local rb_failed=0
         for core in "${committed[@]}"; do
             cfg="${cfg_path[$core]}"
-            local c_rec
-            c_rec=$(nx_receipt "$cfg" 2>/dev/null || true)
-            if [[ -f "$work/${core}_old.hl" && -n "$c_rec" && -f "$work/${core}_old.rec" ]]; then
-                mv -f "$work/${core}_old.hl" "$cfg" && mv -f "$work/${core}_old.rec" "$c_rec" || true
-            else
-                local rb="${cfg}.rb.$$"
-                cp -a "$work/${core}_old.json" "$rb" && chown "${NEXUS_USER}" "$rb" && chmod 600 "$rb" && mv -f "$rb" "$cfg" && nx_record "$cfg" || rm -f -- "$rb"
+            # Restore through the verified primitive and compare the bytes. A core whose
+            # original config is not provably back is never restarted: it would run the
+            # new routing (e.g. towards a WARP that is being stopped).
+            if ! nx_restore_file "$cfg" "$work/${core}_old" || ! cmp -s "$cfg" "$work/${core}_old.json"; then
+                rb_failed=1
+                ui_err "${core} 原配置回退失败，未重启该服务，请检查 ${cfg}。"
+                continue
             fi
-            if (( ${was_active[$core]:-0} )) && nx_owned "$cfg"; then
-                service_ctl restart "${svc_name[$core]}" >/dev/null 2>&1 || true
+            if (( ${was_active[$core]:-0} )); then
+                if ! nx_restart_verified "${svc_name[$core]}" >/dev/null 2>&1; then
+                    rb_failed=1
+                    ui_err "${core} 已回退原配置，但服务未能恢复运行，请检查 ${svc_name[$core]}。"
+                fi
             fi
         done
+        # Keep the original configs whenever any part of the rollback did not complete.
+        if (( rb_failed )); then
+            nx_keep_recovery "$work"
+            ui_err "路由回退未完成，原配置备份保留在 ${work}"
+            return 2
+        fi
         rm -rf -- "$work"
         return 1
     fi
@@ -507,8 +517,9 @@ _commit_socks_outbound() {
     local host="$1" port="$2" user="$3" pass="$4" scope="$5"
     _nx_validate_cli_scope_exists "$scope" || { ui_err "所选节点已变化，请重新选择。"; return 1; }
     nx_available "$SOCKS_CONF" || return 1
-    local work tmp_conf
+    local work tmp_conf rc=0
     work=$(umask 077 && mktemp -d "${SOCKS_CONF}.tx.XXXXXX") || return 1
+    if [[ -f $SOCKS_CONF ]] && ! cp -p "$SOCKS_CONF" "$work/original"; then rm -rf -- "$work"; return 1; fi
     nx_snapshot_file "$SOCKS_CONF" "$work/old" || { rm -rf -- "$work"; return 1; }
     tmp_conf="$work/new"
     if command -v jq >/dev/null 2>&1; then
@@ -530,14 +541,15 @@ EOF
         rm -rf -- "$work"
         return 1
     fi
-    if ! nx_record "$SOCKS_CONF" || ! apply_all_routing; then
-        if ! nx_restore_file "$SOCKS_CONF" "$work/old"; then
-            ui_err "SOCKS5 出口恢复失败，已保留恢复文件  $work"
-            return 1
-        fi
-        rm -rf -- "$work"
+    if ! nx_record "$SOCKS_CONF"; then
+        rc=1
+    else
+        apply_all_routing || rc=$?
+    fi
+    if (( rc )); then
+        _nx_undo_socks_change "$work" || return 2
         ui_err "应用 SOCKS5 路由失败，已恢复原有出口设置。"
-        return 1
+        return "$rc"
     fi
     rm -rf -- "$work"
     ui_ok "已保存 SOCKS5 出口: ${host}:${port} (作用范围: ${scope})"
@@ -546,23 +558,44 @@ EOF
 disable_socks_outbound() {
     if (( NX_LOCK_HELD == 0 )); then nx_with_lock disable_socks_outbound "$@"; return $?; fi
     nx_available "$SOCKS_CONF" || return 1
-    local had_old=0 old_bak=""
-    if [[ -f "$SOCKS_CONF" ]]; then
-        had_old=1
-        old_bak=$(mktemp "${SOCKS_CONF}.bak.XXXXXX") || return 1
-        cp -a "$SOCKS_CONF" "$old_bak" || { rm -f "$old_bak"; return 1; }
-    fi
+    local work rc=0
+    work=$(umask 077 && mktemp -d "${SOCKS_CONF}.tx.XXXXXX") || return 1
+    # The hard-linked snapshot keeps the original data even after the file is unlinked.
+    if [[ -f $SOCKS_CONF ]] && ! cp -p "$SOCKS_CONF" "$work/original"; then rm -rf -- "$work"; return 1; fi
+    nx_snapshot_file "$SOCKS_CONF" "$work/old" || { rm -rf -- "$work"; return 1; }
     if ! nx_remove "$SOCKS_CONF"; then
-        rm -f "$old_bak"
+        # nx_remove can fail after deleting the file (its receipt could not be removed).
+        _nx_undo_socks_change "$work" || return 2
+        ui_err "清除 SOCKS5 出口配置失败，已保持原有设置。"
         return 1
     fi
-    if ! apply_all_routing; then
-        if (( had_old )); then
-            mv -f "$old_bak" "$SOCKS_CONF" && chmod 600 "$SOCKS_CONF" && nx_record "$SOCKS_CONF" || true
-        fi
+    apply_all_routing || rc=$?
+    if (( rc )); then
+        _nx_undo_socks_change "$work" || return 2
         ui_err "路由同步失败，已恢复原有 SOCKS5 出口配置，请检查日志。"
-        return 1
+        return "$rc"
     fi
-    rm -f "$old_bak"
+    rm -rf -- "$work"
     ui_ok "已清除 SOCKS5 出口配置。"
+}
+
+# Put the SOCKS5 config and its receipt back exactly as snapshotted. The snapshot is
+# deleted only once the original is provably back; otherwise it is kept and registered.
+_nx_undo_socks_change() {
+    local work=$1 back=0
+    if nx_restore_file "$SOCKS_CONF" "$work/old"; then
+        if [[ -f $work/original ]]; then cmp -s "$SOCKS_CONF" "$work/original" && back=1
+        elif [[ ! -e $SOCKS_CONF && ! -L $SOCKS_CONF ]]; then back=1; fi
+    fi
+    if (( back )); then
+        rm -rf -- "$work"
+        return 0
+    fi
+    nx_keep_recovery "$work"
+    if [[ -f $work/original ]]; then
+        ui_err "原 SOCKS5 出口配置恢复失败，备份保留在 ${work}/original"
+    else
+        ui_err "SOCKS5 出口配置未能恢复为空，请检查 ${SOCKS_CONF}，恢复记录  ${work}"
+    fi
+    return 1
 }

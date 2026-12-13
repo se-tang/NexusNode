@@ -164,19 +164,19 @@ ui_pause() {
 }
 
 ui_service_active() {
-    local svc=$1 pidfile="${NX_RUN:-/run}/$1-${NX_ID:-}.pid"
+    local svc=$1 pidfile="${NX_RUN:-/run}/$1-${NX_ID:-}.pid" pid=''
     if [[ ${INIT_SYSTEM:-} == systemd ]]; then
         command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc.service" 2>/dev/null
     elif [[ -n ${INIT_SYSTEM:-} ]]; then
         if [[ -d ${NX_RUN:-/run}/openrc ]]; then
             command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1
         else
-            [[ -f $pidfile ]] && nx_pid_matches "$(<"$pidfile")" "$svc"
+            [[ -f $pidfile ]] && { read -r pid < "$pidfile" || [[ -n $pid ]]; } 2>/dev/null && nx_pid_matches "$pid" "$svc"
         fi
     else
         (command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc.service" 2>/dev/null) ||
         (command -v rc-service >/dev/null 2>&1 && rc-service "$svc" status >/dev/null 2>&1) ||
-        ([[ -f $pidfile ]] && nx_pid_matches "$(<"$pidfile")" "$svc")
+        { [[ -f $pidfile ]] && { read -r pid < "$pidfile" || [[ -n $pid ]]; } 2>/dev/null && nx_pid_matches "$pid" "$svc"; }
     fi
 }
 

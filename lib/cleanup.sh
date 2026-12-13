@@ -23,8 +23,14 @@ nx_remove_service() {
     else
         file="$NX_RUN/$svc-$NX_ID.pid"
         if [[ -d $NX_RUN/openrc ]]; then
-            if [[ -f $file ]]; then rc-service "$svc" stop || return 1; fi
+            if [[ -f $file ]] && ! rc-service "$svc" stop; then
+                # A crashed service may refuse a normal stop. Only a dead pid is cleared.
+                nx_pidfile_stale "$file" || return 1
+                # Keep the service definition for a retry if OpenRC cannot reset its state.
+                rc-service "$svc" zap >/dev/null 2>&1 || return 1
+            fi
             if [[ -L /etc/runlevels/default/$svc ]]; then rc-update del "$svc" default || return 1; fi
+            if [[ -e $file ]] && nx_pidfile_stale "$file"; then rm -f "$file" || return 1; fi
             [[ ! -e $file ]] || return 1
         else
             nx_background stop "$svc" || return 1
@@ -117,6 +123,8 @@ nx_remove_component() {
     for f in "${files[@]}"; do nx_remove "$f" || { ui_warn "文件未移除，请检查后重试  $f"; failed=1; }; done
     nx_remove "$NX_STATE/log/nexus-$key.log" inode || failed=1
     if [[ $key == singbox ]]; then nx_remove "$NX_STATE/log/hops_restore.status" inode || failed=1; fi
+    # Backups kept by failed deploys or deletions of this core would keep its directory alive.
+    if [[ $key != warp ]]; then nx_clear_recovery "$key" || failed=1; fi
     for sub in "$dir"/certs/* "$dir/certs" "$dir"; do nx_trim "$sub" || failed=1; done
     return "$failed"
 }
@@ -205,9 +213,14 @@ nx_uninstall_preflight() {
         done
     fi
 
+    # Recovery directories this install registered are removed with it; anything else stops uninstall.
+    local -A recovery=()
+    while IFS= read -r f; do [[ -n $f ]] && recovery["$f"]=1; done < <(nx_recovery_dirs all)
+
     # 1. Check unknown entries in $NX_STATE before touching any service or command
     for f in "$NX_STATE"/* "$NX_STATE"/.*; do
         [[ -e $f || -L $f ]] || continue
+        [[ -z ${recovery[$f]+x} ]] || continue
         base=${f##*/}
         case "$base" in
             .|..|owner|receipts|bin|log|.tx.lock|.tx.lock.d|.tune.lock|.update.lock|hop-*|".panel-$NX_ID")
@@ -240,6 +253,7 @@ nx_uninstall_preflight() {
         "$NX_STATE/log/nexus-xray.log" "$NX_STATE/log/nexus-singbox.log" "$NX_STATE/log/nexus-warp.log"
         "${NX_APP%/*}" "$NX_APP" "$NX_APP/core" "$NX_APP/lib" "$NX_APP/modules"
         "$NX_APP/modules/migrate.sh" "$NX_APP/.version"
+        "${!recovery[@]}"
     )
     for f in "${nx_app_files[@]}"; do
         known_paths+=("$NX_APP/$f")
@@ -303,6 +317,7 @@ uninstall_all() {
     nx_tune_cleanup || return 1
     for key in xray singbox warp; do nx_remove_component "$key" || { failed=1; break; }; done
     if (( failed )); then ui_warn '部分资源已保留，管理命令和安装记录仍可用于重试。'; return 1; fi
+    nx_clear_recovery all || { ui_warn '恢复记录未能清理，管理命令和安装记录仍可用于重试。'; return 1; }
     for f in "$NX_SYSCTL" "${NX_SYSCTL%.conf}-tuning.conf" "$NEXUS_DIR/socks_outbound.conf"; do nx_remove "$f" || failed=1; done
     # Older installs registered an empty backup directory. Only trim it if still empty.
     for f in "$NEXUS_DIR"/{links,backup} "$NEXUS_DIR" "$NEXUS_BIN"; do nx_trim "$f" || failed=1; done
@@ -509,7 +524,7 @@ _nx_delete_node_commit() {
     nx_record "$cfg" || ok=0
     if (( ok && was_active )); then
         restarted=1
-        service_ctl restart "nexus-$key" || ok=0
+        nx_restart_verified "nexus-$key" || ok=0
     fi
     if (( ok )); then
         for (( i=1; i<${#paths[@]}; i++ )); do
@@ -539,7 +554,7 @@ _nx_delete_node_commit() {
         local problem='' archive
         if (( recovery )); then
             problem='配置或关联资源未完全恢复，请检查服务。'
-        elif (( restarted )) && ! service_ctl restart "nexus-$key"; then
+        elif (( restarted )) && ! nx_restart_verified "nexus-$key"; then
             problem="原配置和关联文件已恢复，但服务恢复失败，请检查 nexus-$key。"
         fi
         if [[ -n $problem ]]; then

@@ -243,7 +243,7 @@ nx_plan_node_routes() {
 nx_commit_node() {
     local work=$1 key=$2 port=$3 mode=$4 link=$5 protos=$6 cert_dir=${7:-} hops=${8:-}
     local tx_service="nexus-$key" tx_start_attempted=0 tx_unit_written=0 unit cfg desc cmd file i p
-    local was_active=0 was_enabled=0 had_dir=0 failed=0 ok=1
+    local was_active=0 was_enabled=0 had_dir=0 failed=0 ok=1 keep_unit=0
     local -a paths=() protocols=()
     local target="$NEXUS_DIR/links/${key}_${mode}_${port}.txt"
     case $key in
@@ -313,6 +313,12 @@ nx_commit_node() {
             if (( ! was_active )) && { [[ $INIT_SYSTEM == systemd ]] || ui_service_active "$tx_service"; }; then
                 service_ctl stop "$tx_service" || failed=1
             fi
+            # A start that crashed leaves a dead pidfile (and OpenRC "crashed" state) that
+            # would block every later deploy. If it cannot be reset, keep the unit so
+            # nx rm / uninstall can retry instead of orphaning the pidfile.
+            if (( ! was_active )) && [[ $INIT_SYSTEM != systemd ]] && ! nx_clear_crashed_service "$tx_service"; then
+                failed=1; keep_unit=1
+            fi
             if (( ! was_enabled )); then
                 if [[ $INIT_SYSTEM == systemd ]]; then
                     systemctl disable "$tx_service.service" || failed=1
@@ -324,10 +330,10 @@ nx_commit_node() {
     fi
     for i in "${!paths[@]}"; do nx_restore_file "${paths[i]}" "$work/file-$i" || failed=1; done
     if [[ -n $cert_dir && $had_dir == 0 ]]; then nx_trim "$cert_dir" || failed=1; fi
-    if (( tx_unit_written )); then
+    if (( tx_unit_written && ! keep_unit )); then
         nx_restore_file "$unit" "$work/unit" || failed=1
         if [[ $INIT_SYSTEM == systemd ]]; then systemctl daemon-reload || failed=1; fi
-        if (( was_active && tx_start_attempted )); then service_ctl restart "$tx_service" || failed=1; fi
+        if (( was_active && tx_start_attempted )); then nx_restart_verified "$tx_service" || failed=1; fi
     fi
     if (( failed )); then
         ui_err "部署失败，部分资源未能恢复，已保留恢复记录  $work"
@@ -424,10 +430,19 @@ service_ctl() {
     if [[ $INIT_SYSTEM == systemd ]]; then
         systemctl "$action" "$svc_name.service"
     elif [[ -d $NX_RUN/openrc ]]; then
-        rc-service "$svc_name" "$action"
+        rc-service "$svc_name" "$action" && return 0
+        # A crashed service keeps a dead pidfile and may refuse a normal start.
+        [[ $action == start || $action == restart ]] &&
+            nx_pidfile_stale "$NX_RUN/$svc_name-$NX_ID.pid" || return 1
+        rc-service "$svc_name" zap >/dev/null 2>&1 && rc-service "$svc_name" start
     else
         nx_background "$action" "$svc_name"
     fi
+}
+
+# A restart command can succeed while the process exits a moment later.
+nx_restart_verified() {
+    service_ctl restart "$1" && sleep 1 && ui_service_active "$1"
 }
 
 get_public_ip() {

@@ -378,7 +378,7 @@ deploy_singbox_transaction() {
 
     ensure_nexus_user
     nx_commit_node "$work" singbox "$port" "$mode" "$link_text" "$proto_csv" "$cert_dir" "$hop_range" || rc=$?
-    if (( rc != 2 )); then rm -rf -- "$work"; fi
+    if (( rc != 2 )); then rm -rf -- "$work"; else nx_keep_recovery "$work"; fi
     (( rc == 0 )) || return "$rc"
 
     local port_cert_dir="${NEXUS_DIR}/sing-box/certs/${port}"

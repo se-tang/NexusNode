@@ -1142,7 +1142,7 @@ nx_reload_certs() {
                 failed=1
                 continue
             fi
-            if ! service_ctl restart "$svc" || ! ui_service_active "$svc"; then
+            if ! nx_restart_verified "$svc"; then
                 ui_err "证书 ${domain} 已更新，但重载服务 ${svc} 失败，请手动检查并重试。"
                 failed=1
             fi

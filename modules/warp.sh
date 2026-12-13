@@ -10,8 +10,23 @@ sync_warp_routing() {
 
 install_warp_outbound() {
     if (( NX_LOCK_HELD == 0 )); then nx_with_lock install_warp_outbound "$@"; return $?; fi
-    local f
+    local f was_enabled=0 rc=0
     nx_guard_service nexus-warp new || return 1
+    # A running WARP is never replaced or restarted. Re-enabling only re-syncs node routes.
+    if is_warp_active; then
+        sync_warp_routing "enable" || rc=$?
+        if (( rc )); then
+            ui_err "节点路由同步失败，WARP 出口服务保持原状态运行。"
+            return "$rc"
+        fi
+        ui_ok "WARP 本地分流出口已就绪 (127.0.0.1:40000)"
+        return 0
+    fi
+    if [[ $INIT_SYSTEM == systemd && -f $NX_SYSTEMD/nexus-warp.service ]]; then
+        [[ $(systemctl is-enabled nexus-warp.service 2>/dev/null) == enabled ]] && was_enabled=1
+    elif [[ -L /etc/runlevels/default/nexus-warp ]]; then
+        was_enabled=1
+    fi
     for f in "$NEXUS_BIN"/{wgcf,wireproxy} "$NEXUS_DIR/warp"/{wireproxy.conf,wgcf-account.toml,wgcf-profile.conf}; do
         nx_available "$f" || return 1
     done
@@ -65,7 +80,7 @@ install_warp_outbound() {
             nx_record "${NEXUS_DIR}/warp/wgcf-profile.conf" || return 1
     fi
 
-    cat > "${NEXUS_DIR}/warp/wireproxy.conf" <<EOF
+    cat > "${NEXUS_DIR}/warp/wireproxy.conf" <<EOF || return 1
 WGConfig = ${NEXUS_DIR}/warp/wgcf-profile.conf
 
 [Socks5]
@@ -76,32 +91,99 @@ EOF
     for f in "$NEXUS_DIR/warp"/{wireproxy.conf,wgcf-account.toml,wgcf-profile.conf}; do
         chown "$NEXUS_USER" "$f" && chmod 600 "$f" && nx_record "$f" || return 1
     done
-    create_service "nexus-warp" "${NEXUS_BIN}/wireproxy -c ${NEXUS_DIR}/warp/wireproxy.conf" "NexusNode Cloudflare WARP Local Outbound" || return 1
-    if ! sync_warp_routing "enable"; then
-        service_ctl stop "nexus-warp" >/dev/null 2>&1 || true
-        if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-            systemctl disable "nexus-warp.service" >/dev/null 2>&1 || true
-        elif [[ -d "$NX_RUN/openrc" ]]; then
-            rc-update del "nexus-warp" default >/dev/null 2>&1 || true
+    if ! create_service "nexus-warp" "${NEXUS_BIN}/wireproxy -c ${NEXUS_DIR}/warp/wireproxy.conf" "NexusNode Cloudflare WARP Local Outbound"; then
+        if ! _nx_warp_stand_down "$was_enabled"; then
+            ui_err "WARP 出口服务启动失败，且未能恢复原有启停状态，请检查 nexus-warp 服务。"
+            return 2
         fi
-        ui_err "节点路由同步失败，已停用 WARP 出口服务（账户与配置已保留以便重试）。"
+        ui_err "WARP 出口服务启动失败，已恢复原有启停状态（账户与配置已保留以便重试）。"
+        return 1
+    fi
+    sync_warp_routing "enable" || rc=$?
+    if (( rc )); then
+        # An incomplete rollback can leave a config that still routes to WARP: keep WARP up for it.
+        if (( rc == 2 )) && _nx_routing_uses_warp; then
+            ui_err "节点路由回退未完成，仍有节点配置使用 WARP，已保持 WARP 出口运行，请检查节点出口设置。"
+            return 2
+        fi
+        if ! _nx_warp_stand_down "$was_enabled"; then
+            ui_err "节点路由同步失败，且未能停用本次启动的 WARP 出口服务，请检查 nexus-warp 服务。"
+            return 2
+        fi
+        if (( rc == 2 )); then
+            ui_err "节点路由回退未完成，已停用本次启动的 WARP 出口服务，请检查节点出口设置。"
+            return 2
+        fi
+        ui_err "节点路由同步失败，已停用本次启动的 WARP 出口服务（账户与配置已保留以便重试）。"
         return 1
     fi
     ui_ok "WARP 本地分流出口已就绪 (127.0.0.1:40000)"
 }
 
+# WARP was not running before this attempt: stop it again and keep the original autostart.
+# Every step is verified; a failure is reported so the caller never claims a clean undo.
+_nx_warp_stand_down() {
+    local was_enabled=${1:-0} unit="$NX_OPENRC/nexus-warp" failed=0
+    [[ $INIT_SYSTEM != systemd ]] || unit="$NX_SYSTEMD/nexus-warp.service"
+    # Nothing was registered, so nothing was started.
+    [[ -e $unit || -L $unit ]] || return 0
+    # A systemd restart job can be pending even when is-active is false.
+    if [[ $INIT_SYSTEM == systemd ]] || ui_service_active nexus-warp; then
+        service_ctl stop nexus-warp >/dev/null 2>&1 || failed=1
+    fi
+    ui_service_active nexus-warp && failed=1
+    if [[ $INIT_SYSTEM != systemd ]]; then nx_clear_crashed_service nexus-warp || failed=1; fi
+    (( was_enabled )) && return "$failed"
+    if [[ $INIT_SYSTEM == systemd ]]; then
+        systemctl disable nexus-warp.service >/dev/null 2>&1 || failed=1
+        [[ $(systemctl is-enabled nexus-warp.service 2>/dev/null) != enabled ]] || failed=1
+    elif [[ -d $NX_RUN/openrc ]]; then
+        if [[ -e /etc/runlevels/default/nexus-warp || -L /etc/runlevels/default/nexus-warp ]]; then
+            rc-update del nexus-warp default >/dev/null 2>&1 || failed=1
+        fi
+        [[ ! -e /etc/runlevels/default/nexus-warp && ! -L /etc/runlevels/default/nexus-warp ]] || failed=1
+    fi
+    return "$failed"
+}
+
+# True when any owned core config currently routes through the WARP outbound.
+_nx_routing_uses_warp() {
+    local cfg
+    for cfg in "$NEXUS_DIR/xray/config.json" "$NEXUS_DIR/sing-box/config.json"; do
+        [[ -f $cfg ]] || continue
+        jq -e 'any(.outbounds[]?; .tag == "warp-out")' "$cfg" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
 disable_warp_outbound() {
     if (( NX_LOCK_HELD == 0 )); then nx_with_lock disable_warp_outbound "$@"; return $?; fi
+    local had_warp=0 rc=0
     nx_guard_service nexus-warp || return 1
+    # Remember the original routing: a failed stop must restore it, never invent warp-out.
+    _nx_routing_uses_warp && had_warp=1
     # Switch routing away from WARP FIRST so a routing failure never leaves WARP stopped while configs still use warp-out
-    if ! sync_warp_routing "disable"; then
+    sync_warp_routing "disable" || rc=$?
+    if (( rc )); then
         ui_err "节点路由回退失败，已保持 WARP 服务原状态未停用。"
-        return 1
+        return "$rc"
     fi
     if ! service_ctl stop "nexus-warp" || ui_service_active "nexus-warp"; then
-        sync_warp_routing "enable" >/dev/null 2>&1 || true
-        ui_err "停用 WARP 服务失败，已恢复原路由配置。"
-        return 1
+        if ! ui_service_active "nexus-warp"; then
+            # WARP is down anyway: routing to it would break the split domains.
+            ui_err "停用 WARP 服务时出错，服务已不在运行，节点路由保持不经过 WARP。"
+            return 1
+        fi
+        if (( ! had_warp )); then
+            ui_err "停用 WARP 服务失败，节点路由原本未经过 WARP，已保持原样。"
+            return 1
+        fi
+        if sync_warp_routing "enable" >/dev/null 2>&1; then
+            ui_err "停用 WARP 服务失败，已恢复原路由配置。"
+            return 1
+        fi
+        ui_err "停用 WARP 服务失败，且恢复原路由配置失败，请检查节点出口设置。"
+        return 2
     fi
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
         local en_state=""

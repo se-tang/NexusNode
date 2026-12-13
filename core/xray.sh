@@ -374,7 +374,7 @@ deploy_xray_transaction() {
     else
         rc=1
     fi
-    if (( rc != 2 )); then rm -rf -- "$work"; fi
+    if (( rc != 2 )); then rm -rf -- "$work"; else nx_keep_recovery "$work"; fi
     return "$rc"
 }
 
@@ -683,6 +683,9 @@ EOF
             ;;
     esac
 
-    nx_with_lock deploy_xray_transaction "$inbound_json" "$port" "$mode" "$share_link" "$auto_port" "$deploy_snapshot" || return 1
+    # Keep 2 (recovery incomplete) distinct from a clean failure for the CLI exit status.
+    local tx_rc=0
+    nx_with_lock deploy_xray_transaction "$inbound_json" "$port" "$mode" "$share_link" "$auto_port" "$deploy_snapshot" || tx_rc=$?
+    (( tx_rc == 0 )) || return "$tx_rc"
     ui_node_card "$title" "${TLS_DOMAIN:-$pub_ip}" "$port" "$extra" "$share_link"
 }
