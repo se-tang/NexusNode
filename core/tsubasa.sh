@@ -888,7 +888,7 @@ ts_ask_deploy_port() {
         [[ $def_port != "$exclude" ]] && break
     done
     while :; do
-        ui_ask "$proto 监听端口（1–65535，0 取消）" "$def_port" value "随机" || return 1
+        ui_ask "$proto 端口" "$def_port" value "随机" || return 1
         [[ $value != 0 ]] || return 2
         ts_valid_port "$value" || { ui_warn '请输入 1–65535 之间的端口号，不含前导零。'; continue; }
         if [[ $value == "$exclude" ]]; then ui_warn 'TCP 和 UDP 需使用不同的端口。'; continue; fi
@@ -900,7 +900,6 @@ ts_ask_deploy_port() {
 tui_tsubasa_deploy() (
     local mode=$1 udp_port='' tcp_port='' rc=0 NX_INPUT_EOF_STATUS=1
     ts_require_root && ts_gateway_preflight || return 1
-    ui_info 'NAT 主机请填写服务商已映射的端口，内外端口号须一致。'
     ts_ask_deploy_port UDP udp_port || rc=$?
     if (( rc == 0 )) && [[ $mode == dual ]]; then
         ts_ask_deploy_port TCP tcp_port "$udp_port" || rc=$?
@@ -1025,7 +1024,6 @@ ts_print_card() {
     [[ $mode != dual ]] || printf '  %sTCP 端口  %s%s (SNI %s)\n' "$C_GRAY" "$C_RESET" "$tcp_port" "$sni"
     [[ $mode != quic ]] || printf '  %s伪装站点  %s%s\n' "$C_GRAY" "$C_RESET" "$look_site"
     printf '  %s隧道网段  %s%s  客户端 %s = %s\n' "$C_GRAY" "$C_RESET" "$subnet" "$name" "$ip"
-    ui_info '本机监听检查通过。NAT 主机还需在服务商面板核对公网端口和 TCP / UDP 映射。'
     ui_info '节点管理 5 → 3：查看、复制 yamabiko.toml 或显示二维码。'
     [[ $mode != dual ]] || ui_info 'UDP 不通时，选 5 → 3 → 4 扫 TCP 优先码。'
     if [[ $NON_INTERACTIVE == true ]]; then

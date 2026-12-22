@@ -880,7 +880,7 @@ test_13_tui_ports() (
         local n udp tcp
         for n in 1 3 4; do
             tui_tsubasa_menu <<< "$n"$'\n47780\n' > "$menu"
-            grep -Fq '/47780/' "$NX_RUN/selected"; none grep 'TCP 监听端口' "$menu"
+            grep -Fq '/47780/' "$NX_RUN/selected"; none grep 'TCP 端口' "$menu"
         done
         # Pressing Enter directly fills a valid random high port without probing
         tui_tsubasa_menu <<< $'1\n\n' > "$menu"
