@@ -201,7 +201,7 @@ ui_node_count() {
 ui_header() {
     local x="${C_GRAY}○ 未运行${C_RESET}"
     local sb=$x
-    local active=0 xn sn total='?' summary os arch kernel
+    local active=0 xn sn total='?' summary os arch kernel ts='' tsn=0
     local warp=$x socks="${C_GRAY}○ 未配置${C_RESET}"
     ui_title
     local col=$((UI_WIDE * UI_COL))
@@ -212,7 +212,17 @@ ui_header() {
     xn=$(ui_node_count "$NEXUS_DIR/xray/config.json")
     sn=$(ui_node_count "$NEXUS_DIR/sing-box/config.json")
     if [[ $xn != '?' && $sn != '?' ]]; then total=$((xn+sn)); fi
+    # tsubasa nodes are clients, not inbounds. The row appears once it is deployed.
+    if declare -F nx_tsubasa_deployed >/dev/null && nx_tsubasa_deployed; then
+        tsn=$(nx_tsubasa_clients 2>/dev/null | wc -l)
+        ts="${C_GRAY}○ 未运行${C_RESET}"
+        if ui_service_active nexus-tsubasa; then ts="${C_GREEN}● 运行中${C_RESET}"; active=$((active+1)); fi
+        if [[ $xn != '?' && $sn != '?' ]]; then total=$((xn+sn+tsn)); fi
+    elif declare -F nx_tsubasa_has_config >/dev/null && nx_tsubasa_has_config; then
+        ts="${C_YELLOW}配置异常${C_RESET}"; tsn='?'; total='?'
+    fi
     case $active in
+        3) summary="${C_GREEN}● 三核运行" ;;
         2) summary="${C_GREEN}● 双核运行" ;;
         1) summary="${C_CYAN}● 单核运行" ;;
         0) summary="${C_YELLOW}○ 暂未运行" ;;
@@ -243,6 +253,9 @@ ui_header() {
     if [[ -s $NEXUS_DIR/socks_outbound.conf ]]; then socks="${C_CYAN}● 已配置${C_RESET}"; fi
     printf '  %s%-12s%s%s%*s%s%s%s%s\n' "$C_PURPLE" Xray-core "$C_RESET" "$x" "$((count_col - 20))" '' "$C_GRAY" "$xn" "$suffix" "$C_RESET"
     printf '  %s%-12s%s%s%*s%s%s%s%s\n' "$C_CYAN" sing-box "$C_RESET" "$sb" "$((count_col - 20))" '' "$C_GRAY" "$sn" "$suffix" "$C_RESET"
+    if [[ -n $ts ]]; then
+        printf '  %s%-12s%s%s%*s%s%s%s%s\n' "$C_YELLOW" tsubasa "$C_RESET" "$ts" "$((count_col - 20))" '' "$C_GRAY" "$tsn" "$suffix" "$C_RESET"
+    fi
     printf '  %-12s%s\n' WARP "$warp" SOCKS5 "$socks"
     ui_rule
     printf '\n'
@@ -256,4 +269,65 @@ ui_node_card() {
     printf '  %s服务地址  %s%s\n  %s监听端口  %s%s\n' "$C_GRAY" "$C_RESET" "$addr" "$C_GRAY" "$C_RESET" "$port"
     [[ -z $extra ]] || printf '  %s附加信息  %s%s\n' "$C_GRAY" "$C_RESET" "$extra"
     printf '\n  %s节点链接%s\n%s%s%s\n\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$link" "$C_RESET"
+}
+
+ui_print_qr() {
+    local art cols width correction data=$1
+    # Encode the complete TOML without the optional comment, or the exact URI bytes.
+    if [[ ${2:-} == toml ]]; then
+        [[ $data != '# '* ]] || data=${data#*$'\n'}
+        data+=$'\n'
+    fi
+    command -v qrencode >/dev/null || { ui_err '需要 qrencode，请在节点管理菜单选择二维码安装。'; return 1; }
+    cols=${COLUMNS:-0}
+    if [[ -t 1 && $cols == 0 ]]; then cols=$(stty size 2>/dev/null | awk '{print $2}') || cols=0; fi
+    [[ $cols =~ ^[1-9][0-9]{0,4}$ ]] || cols=0
+    # Prefer medium error correction. Try a smaller symbol before asking for a wider terminal.
+    for correction in M L; do
+        art=$(printf '%s' "$data" | qrencode -l "$correction" -m 4 -t ANSIUTF8) || { ui_err '生成二维码失败，请检查 qrencode。'; return 1; }
+        # Two module rows per line, with an extra half line for odd sizes.
+        width=$(printf '%s\n' "$art" | awk 'END{print NR*2-1}')
+        if (( cols == 0 || cols >= width )); then break; fi
+    done
+    if (( cols && cols < width )); then
+        ui_warn "终端过窄，请横屏或缩小字号至至少 ${width} 列后重试。"; return 1
+    fi
+    ui_warn '二维码含连接凭据，请勿转发。'
+    [[ ${2:-} != toml ]] || ui_info 'Yamabiko → 配置 → 扫码，也可从相册选图。'
+    printf '%s\n' "$art"
+}
+
+ui_qr_dependency() {
+    command -v qrencode >/dev/null && return 0
+    local cmd
+    case "$PKG_MGR" in
+        apt) cmd='apt-get install -y -qq qrencode' ;;
+        apk) cmd='apk add --no-cache cmd:qrencode' ;;
+        yum|dnf) cmd="$PKG_MGR install -y -q qrencode" ;;
+        *) ui_warn '请先安装 qrencode。'; return 1 ;;
+    esac
+    nx_confirm '首次显示二维码需要安装 qrencode，是否继续？' || return 1
+    run_step '安装离线二维码工具' "$cmd" && command -v qrencode >/dev/null
+}
+
+# OSC 52 is opt-in; a terminal may ignore it. Never emit it to a file or pipe.
+ui_node_text() {
+    local content=$1 action encoded
+    ui_warn '内容含连接凭据，请勿转发。'
+    printf '\n%s\n\n' "$content"
+    ui_option 1 '复制到剪贴板' '需终端支持 OSC 52，也可手动选中上文'
+    ui_menu_read 0 action
+    case $action in
+        0) return 0 ;;
+        1)
+            if [[ -t 1 && ${TERM:-} != dumb ]] && command -v base64 >/dev/null &&
+                encoded=$(printf '%s' "$content" | base64 | tr -d '\r\n') && [[ -n $encoded ]]; then
+                printf '\033]52;c;%s\007' "$encoded"
+                ui_info '已发送复制请求。如未生效，请手动选中上方内容。'
+            else
+                ui_info '当前终端不支持直接复制，请手动选中上方内容。'
+            fi ;;
+        *) ui_warn '无效选项，未复制。' ;;
+    esac
+    ui_pause
 }

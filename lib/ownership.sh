@@ -136,8 +136,157 @@ nx_node_tag() {
     fi
 }
 
+
+# ------------------------------------------------------------------------------
+# tsubasa: one service, exit.toml (service level) and peers.toml (one [name]
+# section per client). These readers live here so the inventory, the header and
+# the uninstall checks work without core/tsubasa.sh.
+# ------------------------------------------------------------------------------
+nx_tsubasa_exit() { printf '%s/tsubasa/exit.toml' "$NEXUS_DIR"; }
+nx_tsubasa_peers() { printf '%s/tsubasa/peers.toml' "$NEXUS_DIR"; }
+
+nx_tsubasa_has_config() {
+    local file
+    for file in "$NEXUS_DIR"/tsubasa/{exit,peers}.toml; do
+        [[ ! -e $file && ! -L $file ]] || return 0
+    done
+    return 1
+}
+
+nx_tsubasa_deployed() {
+    local exit_ peers
+    exit_=$(nx_tsubasa_exit); peers=$(nx_tsubasa_peers)
+    [[ -f $exit_ && ! -L $exit_ && -f $peers && ! -L $peers ]] &&
+        nx_owned "$exit_" && nx_owned "$peers"
+}
+
+# Client names in file order. Only names this panel writes are recognised.
+nx_tsubasa_clients() {
+    local peers; peers=$(nx_tsubasa_peers)
+    [[ -f $peers && ! -L $peers ]] || return 1
+    awk '{ l=$0; sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l)
+           if (l ~ /^\[[a-z0-9][a-z0-9-]*\]$/) print substr(l, 2, length(l) - 2) }' "$peers"
+}
+
+# password | ips of one client section, quotes and brackets removed.
+nx_tsubasa_client_field() {
+    local peers name=$1 field=$2 v
+    peers=$(nx_tsubasa_peers)
+    [[ -f $peers && ! -L $peers ]] || return 1
+    v=$(awk -v want="[$name]" -v field="$field" '
+        { l=$0; sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l) }
+        l ~ /^\[/ { insec = (l == want); next }
+        insec {
+            k=l; sub(/=.*$/, "", k); gsub(/[[:space:]]/, "", k)
+            if (k == field) {
+                v=l; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/"/, "", v)
+                sub(/^\[/, "", v); sub(/\]$/, "", v)
+                sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v)
+                print v; exit
+            }
+        }' "$peers") || return 1
+    [[ -n $v ]] || return 1
+    # Newline terminated: a caller that pipes it into `read` must not lose the last line.
+    printf '%s\n' "$v"
+}
+
+# The panel writes simple quoted strings or bare scalars. A trailing # starts
+# a comment only outside quotes. Reject malformed quotes rather than guessing.
+nx_tsubasa_field() {
+    local file=$1 key=$2
+    [[ -f $file && ! -L $file ]] || return 1
+    awk -v want="$key" '
+        { eq=index($0,"="); if (!eq) next
+          k=substr($0,1,eq-1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+          if (k != want) next
+          v=substr($0,eq+1); sub(/^[[:space:]]+/, "", v)
+          if (v ~ /^"[^"]*"[[:space:]]*(#.*)?$/) {
+              sub(/^"/, "", v); sub(/".*/, "", v)
+          } else {
+              sub(/#.*/, "", v); sub(/[[:space:]]+$/, "", v)
+              if (v ~ /["[:space:]]/) exit 1
+          }
+          if (!length(v)) exit 1
+          printf "%s", v; found=1; exit }
+        END { if (!found) exit 1 }' "$file"
+}
+
+# A "# nexus-<key>: value" comment line of exit.toml written by this panel.
+nx_tsubasa_meta() {
+    local file=$1 key=$2 v
+    [[ -f $file && ! -L $file ]] || return 1
+    v=$(sed -nE "s/^#[[:space:]]*nexus-${key}:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p" "$file" | head -n 1)
+    [[ -n $v ]] || return 1
+    printf '%s' "$v"
+}
+
+nx_tsubasa_port() {
+    local listen; listen=$(nx_tsubasa_field "$(nx_tsubasa_exit)" listen) || return 1
+    [[ $listen =~ :([1-9][0-9]{0,4})$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# A link file is verified structurally against the client section it claims:
+# password, port, name and the query the deployed mode allows.
+# 0 = matches, 2 = stale or mismatched, 1 = unreadable or not ours.
+nx_tsubasa_verify_link() {
+    local link=$1 base=${1##*/} name peers exit_ port tcp_port pass mode sni look_host
+    local line query lines=0 udp_ok=0 tcp_ok=0
+    [[ $base =~ ^tsubasa_([a-z0-9][a-z0-9-]{0,31})\.txt$ ]] || return 1
+    name=${BASH_REMATCH[1]}
+    NX_LINK_KEY=tsubasa; NX_LINK_MODE=''; NX_LINK_PORT=''; NX_LINK_TAG=$name
+    NX_LINK_CFG=''; NX_LINK_TOTAL=0; NX_LINK_MATCH_LEGACY=0
+    peers=$(nx_tsubasa_peers); exit_=$(nx_tsubasa_exit)
+    [[ -f $link && ! -L $link ]] && nx_owned "$link" || return 1
+    [[ -f $peers && ! -L $peers ]] && nx_owned "$peers" || return 1
+    [[ -f $exit_ && ! -L $exit_ ]] && nx_owned "$exit_" || return 1
+    port=$(nx_tsubasa_port) || return 1
+    NX_LINK_PORT=$port
+    NX_LINK_CFG=$peers
+    pass=$(nx_tsubasa_client_field "$name" password) || return 2
+    NX_LINK_TOTAL=$(nx_tsubasa_clients | wc -l)
+    mode=$(nx_tsubasa_meta "$exit_" mode) || return 1
+    case $mode in
+        udp|dual|quic|faketcp) ;;
+        *) return 1 ;;
+    esac
+    sni=$(nx_tsubasa_meta "$exit_" sni || true)
+    tcp_port=$(nx_tsubasa_field "$exit_" tcp-listen || true); tcp_port=${tcp_port#:}
+    look_host=$(nx_tsubasa_field "$exit_" look-site || true); look_host=${look_host%:*}
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -n $line ]] || continue
+        (( ++lines ))
+        [[ $line =~ ^tsubasa://([0-9a-f]{32})@(\[[0-9a-fA-F:]+\]|[^:/?#]+):([1-9][0-9]{0,4})(\?[^#]*)?#(.+)$ ]] || return 2
+        # The TCP fallback line of a dual deployment listens on its own port.
+        case "$mode:${BASH_REMATCH[4]#\?}" in
+            dual:transport=tcp\&sni=*) [[ ${BASH_REMATCH[3]} == "$tcp_port" ]] || return 2 ;;
+            *) [[ ${BASH_REMATCH[3]} == "$port" ]] || return 2 ;;
+        esac
+        [[ ${BASH_REMATCH[1]} == "$pass" ]] || return 2
+        query=${BASH_REMATCH[4]#\?}
+        case "$mode:$query" in
+            udp:obfs=tls) [[ ${BASH_REMATCH[5]} == "$name" ]] || return 2 ;;
+            dual:obfs=tls) [[ ${BASH_REMATCH[5]} == "$name" ]] || return 2; udp_ok=1 ;;
+            dual:transport=tcp\&sni=*)
+                # The TCP fallback carries its own node name; yamabiko refuses duplicates.
+                [[ $query == "transport=tcp&sni=$sni" && ${BASH_REMATCH[5]} == "$name-tcp" ]] || return 2
+                tcp_ok=1 ;;
+            quic:look=quic\&sni=*) [[ $query == "look=quic&sni=$look_host" && ${BASH_REMATCH[5]} == "$name" ]] || return 2 ;;
+            faketcp:transport=faketcp-auto\&obfs=tls) [[ ${BASH_REMATCH[5]} == "$name" ]] || return 2 ;;
+            *) return 2 ;;
+        esac
+    done < "$link"
+    (( lines >= 1 )) || return 2
+    if [[ $mode == dual ]]; then (( udp_ok && tcp_ok && lines == 2 )) || return 2; else (( lines == 1 )) || return 2; fi
+    return 0
+}
+
 nx_parse_link_file() {
     local name=${1##*/}
+    if [[ $name =~ ^tsubasa_([a-z0-9][a-z0-9-]{0,31})\.txt$ ]]; then
+        NX_LINK_KEY=tsubasa; NX_LINK_MODE=''; NX_LINK_PORT=''; NX_LINK_TAG=${BASH_REMATCH[1]}
+        return 0
+    fi
     [[ $name =~ ^(xray|singbox)_([a-z0-9-]+)_([1-9][0-9]{0,4})\.txt$ ]] || return 1
     NX_LINK_KEY=${BASH_REMATCH[1]}
     NX_LINK_MODE=${BASH_REMATCH[2]}
@@ -157,6 +306,7 @@ nx_verify_node_link() {
     local link=$1 dir field cfg status_out other
     NX_LINK_KEY=''; NX_LINK_MODE=''; NX_LINK_PORT=''; NX_LINK_TAG=''; NX_LINK_CFG=''; NX_LINK_TOTAL=0; NX_LINK_MATCH_LEGACY=0
     nx_parse_link_file "$link" || return 1
+    if [[ $NX_LINK_KEY == tsubasa ]]; then nx_tsubasa_verify_link "$link"; return $?; fi
     if [[ $NX_LINK_KEY == xray ]]; then dir=xray; field=port; else dir=sing-box; field=listen_port; fi
     cfg="$NEXUS_DIR/$dir/config.json"
     NX_LINK_CFG="$cfg"
@@ -205,10 +355,11 @@ nx_inbounds() {
 }
 
 nx_node_inventory() {
-    local key cfg field rows port tag f sig idx rc label
+    local filter=${1:-} key cfg field rows port tag f sig idx rc label name
     local -A linked=()
     NX_NAMES=() NX_LINKS=() NX_SIGS=() NX_TAGS=() NX_STALE=() NX_LIST_ERRORS=0
     for key in singbox xray; do
+        [[ -z $filter || $filter == "$key" ]] || continue
         if [[ $key == xray ]]; then cfg="$NEXUS_DIR/xray/config.json"; field=port
         else cfg="$NEXUS_DIR/sing-box/config.json"; field=listen_port; fi
         [[ -e $cfg || -L $cfg ]] || continue
@@ -233,12 +384,26 @@ nx_node_inventory() {
             fi
         done <<< "$rows"
     done
+    if [[ -z $filter || $filter == tsubasa ]] && nx_tsubasa_deployed; then
+        if sig=$(nx_signature "$(nx_tsubasa_peers)" 2>/dev/null); then
+            while IFS= read -r name; do
+                [[ -n $name ]] || continue
+                idx=${#NX_NAMES[@]}
+                NX_NAMES+=("tsubasa_${name}"); NX_SIGS+=("$sig"); NX_LINKS+=(''); NX_TAGS+=('')
+                linked["tsubasa:$name"]=$idx
+            done < <(nx_tsubasa_clients)
+        else
+            NX_LIST_ERRORS=1
+        fi
+    fi
     for f in "$NEXUS_DIR"/links/*.txt; do
         [[ -e $f || -L $f ]] || continue
+        [[ -z $filter || ${f##*/} == "${filter}_"* ]] || continue
         rc=0; nx_verify_node_link "$f" || rc=$?
         if (( rc == 2 )); then NX_STALE+=("$f"); continue; fi
         if (( rc != 0 )) || [[ ! -s $f ]]; then NX_LIST_ERRORS=1; continue; fi
-        idx=${linked["$NX_LINK_KEY:$NX_LINK_PORT"]:-}
+        if [[ $NX_LINK_KEY == tsubasa ]]; then idx=${linked["tsubasa:$NX_LINK_TAG"]:-}
+        else idx=${linked["$NX_LINK_KEY:$NX_LINK_PORT"]:-}; fi
         [[ -n $idx ]] || continue
         NX_LINKS[idx]=$f
         label=${f##*/}; NX_NAMES[idx]=${label%.txt}
@@ -246,16 +411,25 @@ nx_node_inventory() {
 }
 
 nx_print_nodes() {
-    local i f
-    nx_node_inventory
+    # With a core selected, list metadata only. Bare `nx links` keeps its CLI output.
+    local filter=${1:-} i f label
+    nx_node_inventory "$filter"
     if (( ! ${#NX_NAMES[@]} && ! NX_LIST_ERRORS )); then ui_info '当前尚未部署任何节点。'; fi
     for i in "${!NX_NAMES[@]}"; do
-        printf '  %s%d.%s %s%s%s\n' "$C_GREEN" "$((i+1))" "$C_RESET" "$C_BOLD" "${NX_NAMES[i]}" "$C_RESET"
+        label=${NX_NAMES[i]}
+        [[ -z $filter ]] || label=${label#"${filter}_"}
+        printf '  %s%d.%s %s%s%s\n' "$C_GREEN" "$((i+1))" "$C_RESET" "$C_BOLD" "$label" "$C_RESET"
         f=${NX_LINKS[i]}
-        if [[ -n $f ]] && nx_owned "$f"; then
+        if [[ -z $f ]]; then
+            ui_warn '节点已配置，分享链接缺失或无法核实。'
+        elif [[ -n $filter ]]; then
+            continue
+        elif [[ ${NX_NAMES[i]} == tsubasa_* ]]; then
+            ui_info "导出完整配置：nx links tsubasa ${NX_NAMES[i]#tsubasa_}"
+        elif nx_owned "$f"; then
             printf '     %s%s%s\n\n' "$C_CYAN" "$(<"$f")" "$C_RESET"
         else
-            ui_warn '节点已配置，分享链接缺失或无法核实。'
+            ui_warn '分享链接已变化，请刷新后重试。'
         fi
     done
     if (( NX_LIST_ERRORS )); then ui_warn '部分记录无法核实，已隐藏对应链接。'; fi
@@ -307,7 +481,7 @@ nx_register_commands() {
     done
 }
 
-nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net,update}.sh core/{xray,singbox}.sh modules/{doctor,tune,socks_out,warp}.sh)
+nx_app_files=(nexus.sh install.sh lib/{ui,env,ownership,cleanup,net,update}.sh core/{xray,singbox,tsubasa}.sh modules/{doctor,tune,socks_out,warp}.sh)
 
 nx_install_app() {
     local src=$1 rel
@@ -368,6 +542,7 @@ nx_service_cmd() {
         nexus-xray) echo "$NEXUS_BIN/xray run -c $NEXUS_DIR/xray/config.json" ;;
         nexus-singbox) echo "$NEXUS_BIN/sing-box run -c $NEXUS_DIR/sing-box/config.json" ;;
         nexus-warp) echo "$NEXUS_BIN/wireproxy -c $NEXUS_DIR/warp/wireproxy.conf" ;;
+        nexus-tsubasa) echo "$NEXUS_BIN/tsubasa-tun -config $NEXUS_DIR/tsubasa/exit.toml" ;;
         *) return 1 ;;
     esac
 }
@@ -510,7 +685,8 @@ nx_recovery_dirs() {
     case ${1:-all} in
         xray) found=("$NEXUS_DIR"/xray/.tx.*) ;;
         singbox) found=("$NEXUS_DIR"/sing-box/.tx.*) ;;
-        *) found=("$NEXUS_DIR"/{xray,sing-box}/.tx.* "$NX_STATE"/routing.* "$socks".tx.*) ;;
+        tsubasa) found=("$NEXUS_DIR"/tsubasa/.tx.*) ;;
+        *) found=("$NEXUS_DIR"/{xray,sing-box,tsubasa}/.tx.* "$NX_STATE"/routing.* "$socks".tx.*) ;;
     esac
     for d in "${found[@]}"; do
         [[ -d $d && ! -L $d ]] && nx_owned "$d" dir && printf '%s\n' "$d"
@@ -547,7 +723,12 @@ nx_background() {
             rm -f "$pidfile" || return 1
         else
             nx_pid_matches "$pid" "$svc" && kill -TERM "$pid" || return 1
-            for i in {1..50}; do nx_pid_exited "$pid" && break; sleep 0.1; done
+            # tsubasa reverts its gateway rules on SIGTERM; give it more than the default 5s.
+            if [[ $svc == nexus-tsubasa ]]; then
+                for i in {1..200}; do nx_pid_exited "$pid" && break; sleep 0.1; done
+            else
+                for i in {1..50}; do nx_pid_exited "$pid" && break; sleep 0.1; done
+            fi
             nx_pid_exited "$pid" && rm -f "$pidfile" || return 1
         fi
     fi

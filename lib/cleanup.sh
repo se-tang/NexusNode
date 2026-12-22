@@ -64,9 +64,18 @@ nx_remove_component() {
         xray) dir=$NEXUS_DIR/xray; files=("$NEXUS_BIN"/{xray,geoip.dat,geosite.dat}) ;;
         singbox) dir=$NEXUS_DIR/sing-box; files=("$NEXUS_BIN/sing-box") ;;
         warp) dir=$NEXUS_DIR/warp; files=("$NEXUS_BIN"/{wgcf,wireproxy} "$dir"/{wgcf-account.toml,wgcf-profile.conf,wireproxy.conf}) ;;
+        tsubasa)
+            dir=$NEXUS_DIR/tsubasa
+            files=("$NEXUS_BIN/tsubasa-tun" "$dir/exit.toml" "$dir/peers.toml" "$dir/certs/cert.pem" "$dir/certs/key.pem"
+                   "$dir/licenses/LICENSE" "$dir/licenses/NOTICE" "$dir/licenses/THIRD-PARTY-LICENSES.txt")
+            ;;
         *) return 1 ;;
     esac
-    if [[ $key != warp ]]; then
+    if [[ $key == tsubasa ]]; then
+        for f in "$NEXUS_DIR/links/tsubasa_"*.txt; do
+            if [[ -e $f || -L $f ]]; then files+=("$f"); fi
+        done
+    elif [[ $key != warp ]]; then
         files+=("$dir/config.json")
         # Reconcile legitimately renewed legacy ACME certs before availability check so direct CLI uninstall matches panel uninstall
         if [[ $key == xray ]] && declare -F nx_cert_validate_pair >/dev/null 2>&1 && declare -F nx_acme_find_verified_conf >/dev/null 2>&1; then
@@ -100,6 +109,11 @@ nx_remove_component() {
         return $?
     fi
     nx_remove_service "nexus-$key" stop || { ui_warn "无法停止或禁用服务，请检查 nexus-$key"; return 1; }
+    # SIGTERM lets the daemon release its rules. Generic names/comments cannot
+    # distinguish our network objects from those of an independent installation.
+    if [[ $key == tsubasa && -f $dir/exit.toml && -n $(nx_tsubasa_residue) ]]; then
+        ui_warn '检测到同名网卡或网络规则，无法确认归属，已保留。请核对 tsub0 和 tsubasa 网关规则。'
+    fi
     # Keep the config and link available for a retry if a dependency cannot be removed.
     if [[ $key == singbox ]] && ! nx_clear_hops; then
         ui_warn '清理端口跳跃失败，sing-box 已停止。检查规则后可重新删除节点或卸载内核。'
@@ -125,7 +139,11 @@ nx_remove_component() {
     if [[ $key == singbox ]]; then nx_remove "$NX_STATE/log/hops_restore.status" inode || failed=1; fi
     # Backups kept by failed deploys or deletions of this core would keep its directory alive.
     if [[ $key != warp ]]; then nx_clear_recovery "$key" || failed=1; fi
-    for sub in "$dir"/certs/* "$dir/certs" "$dir"; do nx_trim "$sub" || failed=1; done
+    if [[ $key == tsubasa ]]; then
+        for sub in "$dir/certs" "$dir/licenses" "$dir"; do nx_trim "$sub" || failed=1; done
+    else
+        for sub in "$dir"/certs/* "$dir/certs" "$dir"; do nx_trim "$sub" || failed=1; done
+    fi
     return "$failed"
 }
 
@@ -141,7 +159,7 @@ _nx_extract_raw_socks_scope() {
 
 uninstall_core() {
     if (( NX_LOCK_HELD == 0 )); then nx_with_lock uninstall_core "$@"; return $?; fi
-    case $1 in xray|singbox) ;; *) ui_err '请选择 xray 或 singbox'; return 1 ;; esac
+    case $1 in xray|singbox|tsubasa) ;; *) ui_err '请选择 xray、singbox 或 tsubasa'; return 1 ;; esac
     nx_load_id || { ui_warn '未找到可信安装标识，未执行卸载。'; return 1; }
     local socks=${SOCKS_CONF:-$NEXUS_DIR/socks_outbound.conf} scope='' exclusive=''
     if [[ -e $socks || -L $socks ]]; then
@@ -197,7 +215,7 @@ nx_uninstall_preflight() {
     local f base rec key dir entry blocked=0
     local -A known_receipts=()
     nx_panel_preflight || return 1
-    for key in xray singbox warp; do nx_remove_component "$key" check || return 1; done
+    for key in xray singbox tsubasa warp; do nx_remove_component "$key" check || return 1; done
     for f in "$NX_SYSCTL" "${NX_SYSCTL%.conf}-tuning.conf" "$NEXUS_DIR/socks_outbound.conf"; do
         nx_available "$f" || return 1
     done
@@ -241,16 +259,23 @@ nx_uninstall_preflight() {
     local -a known_paths=(
         "$NX_COMMANDS/nexus" "$NX_COMMANDS/nx"
         "$NX_SYSTEMD/nexus-xray.service" "$NX_SYSTEMD/nexus-singbox.service" "$NX_SYSTEMD/nexus-warp.service"
+        "$NX_SYSTEMD/nexus-tsubasa.service"
         "$NX_OPENRC/nexus-xray" "$NX_OPENRC/nexus-singbox" "$NX_OPENRC/nexus-warp"
+        "$NX_OPENRC/nexus-tsubasa"
         "$NX_SYSCTL" "${NX_SYSCTL%.conf}-tuning.conf" "$NEXUS_DIR/socks_outbound.conf"
         "$NEXUS_DIR" "$NEXUS_DIR/links" "$NEXUS_DIR/backup"
         "$NEXUS_DIR/xray" "$NEXUS_DIR/xray/certs" "$NEXUS_DIR/xray/config.json"
         "$NEXUS_DIR/sing-box" "$NEXUS_DIR/sing-box/certs" "$NEXUS_DIR/sing-box/config.json"
         "$NEXUS_DIR/warp" "$NEXUS_DIR/warp/wgcf-account.toml" "$NEXUS_DIR/warp/wgcf-profile.conf" "$NEXUS_DIR/warp/wireproxy.conf"
+        "$NEXUS_DIR/tsubasa" "$NEXUS_DIR/tsubasa/certs" "$NEXUS_DIR/tsubasa/licenses"
+        "$NEXUS_DIR/tsubasa/exit.toml" "$NEXUS_DIR/tsubasa/peers.toml"
+        "$NEXUS_DIR/tsubasa/certs/cert.pem" "$NEXUS_DIR/tsubasa/certs/key.pem"
+        "$NEXUS_DIR/tsubasa/licenses/LICENSE" "$NEXUS_DIR/tsubasa/licenses/NOTICE" "$NEXUS_DIR/tsubasa/licenses/THIRD-PARTY-LICENSES.txt"
         "$NEXUS_BIN" "$NEXUS_BIN/xray" "$NEXUS_BIN/geoip.dat" "$NEXUS_BIN/geosite.dat"
-        "$NEXUS_BIN/sing-box" "$NEXUS_BIN/wgcf" "$NEXUS_BIN/wireproxy"
+        "$NEXUS_BIN/sing-box" "$NEXUS_BIN/wgcf" "$NEXUS_BIN/wireproxy" "$NEXUS_BIN/tsubasa-tun"
         "$NX_STATE/log" "$NEXUS_LOG" "$NX_STATE/log/hops_restore.status"
         "$NX_STATE/log/nexus-xray.log" "$NX_STATE/log/nexus-singbox.log" "$NX_STATE/log/nexus-warp.log"
+        "$NX_STATE/log/nexus-tsubasa.log"
         "${NX_APP%/*}" "$NX_APP" "$NX_APP/core" "$NX_APP/lib" "$NX_APP/modules"
         "$NX_APP/modules/migrate.sh" "$NX_APP/.version"
         "${!recovery[@]}"
@@ -258,7 +283,7 @@ nx_uninstall_preflight() {
     for f in "${nx_app_files[@]}"; do
         known_paths+=("$NX_APP/$f")
     done
-    for f in "$NEXUS_DIR"/links/{xray,singbox}_*.txt \
+    for f in "$NEXUS_DIR"/links/{xray,singbox,tsubasa}_*.txt \
              "$NEXUS_DIR"/xray/certs/* "$NEXUS_DIR"/xray/certs/*/{cert,key}.pem \
              "$NEXUS_DIR"/sing-box/certs/* "$NEXUS_DIR"/sing-box/certs/*/{cert,key}.pem \
              "$NX_STATE"/hop-*; do
@@ -272,6 +297,7 @@ nx_uninstall_preflight() {
         [[ -n $rec ]] && known_receipts["${rec##*/}"]=1
     done
     for dir in "$NEXUS_DIR" "$NEXUS_DIR"/{links,backup,xray,sing-box,warp} \
+               "$NEXUS_DIR/tsubasa" "$NEXUS_DIR/tsubasa/certs" "$NEXUS_DIR/tsubasa/licenses" \
                "$NEXUS_DIR"/{xray,sing-box}/certs{,/*} "$NEXUS_BIN" "$NX_STATE/log"; do
         [[ -e $dir || -L $dir ]] || continue
         [[ -d $dir && ! -L $dir ]] || { ui_warn "目录类型异常，请核对路径  $dir"; return 1; }
@@ -315,7 +341,7 @@ uninstall_all() {
     nx_uninstall_preflight || { ui_warn '卸载预检未通过，管理命令和安装记录均已保留，处理后可重试。'; return 1; }
     nx_retire_old_module || return 1
     nx_tune_cleanup || return 1
-    for key in xray singbox warp; do nx_remove_component "$key" || { failed=1; break; }; done
+    for key in xray singbox tsubasa warp; do nx_remove_component "$key" || { failed=1; break; }; done
     if (( failed )); then ui_warn '部分资源已保留，管理命令和安装记录仍可用于重试。'; return 1; fi
     nx_clear_recovery all || { ui_warn '恢复记录未能清理，管理命令和安装记录仍可用于重试。'; return 1; }
     for f in "$NX_SYSCTL" "${NX_SYSCTL%.conf}-tuning.conf" "$NEXUS_DIR/socks_outbound.conf"; do nx_remove "$f" || failed=1; done
@@ -375,6 +401,10 @@ nx_confirm() {
 
 nx_delete_node() {
     local link=$1 expected_sig=${2:-} name=${1##*/} key port cfg count node_tag vrc=0
+    if [[ $name =~ ^tsubasa_[a-z0-9][a-z0-9-]{0,31}\.txt$ ]]; then
+        nx_delete_tsubasa_client "$link" "$expected_sig" "${3:-}"
+        return $?
+    fi
     nx_verify_node_link "$link" || vrc=$?
     if [[ ( ${3:-} == c && $vrc != 2 ) || ( ${3:-} == d && $vrc == 2 ) ]]; then
         ui_warn '链接状态已变化，请刷新列表后再选择。'; return 1
@@ -628,4 +658,146 @@ nx_drop_hop_rule() {
             done ;;
         *) return 1 ;;
     esac
+}
+
+# ------------------------------------------------------------------------------
+# tsubasa clients: peers.toml is one section per client and must keep at least
+# one section, so removing the last client removes the whole service.
+# ------------------------------------------------------------------------------
+_nx_tsubasa_save_link() {
+    local file=$1 content=$2 tmp
+    nx_available "$file" || return 1
+    tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+    printf '%s\n' "$content" > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$file" && nx_record "$file" || {
+        rm -f -- "$tmp"; return 1
+    }
+}
+
+# add: name password ip link-content | remove: name link-file
+_nx_tsubasa_peers_commit() {
+    local action=$1 name=$2 a3=${3:-} a4=${4:-} a5=${5:-}
+    local peers work tmp was_active=0 ok=1 failed=0 restarted=0 i subnet
+    local -a paths
+    peers=$(nx_tsubasa_peers)
+    [[ -f $peers && ! -L $peers ]] && nx_owned "$peers" || { ui_warn "无法确认客户端配置归属  $peers"; return 1; }
+    nx_guard_service nexus-tsubasa && ts_check_runtime_files || return 1
+    work=$(umask 077 && mktemp -d "$NEXUS_DIR/tsubasa/.tx.XXXXXX") || return 1
+    tmp="$work/peers.new"
+    if [[ $action == add ]]; then
+        cp -p "$peers" "$tmp" || { rm -rf -- "$work"; return 1; }
+        printf '\n[%s]\npassword = "%s"\nips = ["%s"]\n' "$name" "$a3" "$a4" >> "$tmp" || { rm -rf -- "$work"; return 1; }
+        paths=("$peers" "$NEXUS_DIR/links/tsubasa_${name}.txt")
+    else
+        awk -v sec="[$name]" '
+            { l=$0; sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l) }
+            l ~ /^\[/ { if (l == sec) { skip=1; next } skip=0 }
+            !skip { print }' "$peers" > "$tmp" || { rm -rf -- "$work"; return 1; }
+        paths=("$peers" "$a3")
+    fi
+    subnet=$(nx_tsubasa_field "$(nx_tsubasa_exit)" tun-addr || true)
+    if ! ts_validate_peers "$tmp" "$subnet"; then
+        rm -rf -- "$work"; return 1
+    fi
+    chmod 600 "$tmp" || { rm -rf -- "$work"; return 1; }
+    ui_service_active nexus-tsubasa && was_active=1
+    for i in "${!paths[@]}"; do
+        nx_snapshot_file "${paths[i]}" "$work/file-$i" || { rm -rf -- "$work"; return 1; }
+    done
+    mv -f "$tmp" "$peers" && nx_record "$peers" || ok=0
+    if (( ok && was_active )); then
+        restarted=1
+        nx_restart_verified nexus-tsubasa || ok=0
+        if (( ok )) && declare -F ts_service_healthy >/dev/null; then ts_service_healthy || ok=0; fi
+    fi
+    if (( ok )); then
+        if [[ $action == add ]]; then _nx_tsubasa_save_link "${paths[1]}" "$a5" || ok=0
+        else nx_remove "$a3" || ok=0; fi
+    fi
+    if (( ok )); then rm -rf -- "$work"; return 0; fi
+    for i in "${!paths[@]}"; do nx_restore_file "${paths[i]}" "$work/file-$i" || failed=1; done
+    if (( restarted )) && ! nx_restart_verified nexus-tsubasa; then failed=1; fi
+    if (( failed )); then
+        nx_keep_recovery "$work"
+        ui_err "操作失败，部分资源未能恢复，已保留恢复记录  $work"
+        return 2
+    fi
+    rm -rf -- "$work"
+    ui_err '操作失败，已撤销本次客户端变更。'
+    return 1
+}
+
+_nx_tsubasa_delete_confirmed() {
+    local link=$1 expected=$2 name=$3 vrc=0 peers
+    nx_verify_node_link "$link" || vrc=$?
+    peers=$(nx_tsubasa_peers)
+    if [[ $vrc != 0 || $NX_LINK_TAG != "$name" ]] ||
+       { [[ -n $expected ]] && [[ $(nx_signature "$peers" 2>/dev/null) != "$expected" ]]; }; then
+        ui_warn '确认期间节点已变化，已取消删除，请刷新列表后重试。'
+        return 1
+    fi
+    if [[ $NX_LINK_TOTAL == 1 ]]; then uninstall_core tsubasa; return $?; fi
+    _nx_tsubasa_peers_commit remove "$name" "$link"
+}
+
+nx_delete_tsubasa_client() {
+    local link=$1 expected=${2:-} act=${3:-} vrc=0 name
+    nx_verify_node_link "$link" || vrc=$?
+    if [[ ( $act == c && $vrc != 2 ) || ( $act == d && $vrc == 2 ) ]]; then
+        ui_warn '链接状态已变化，请刷新列表后再选择。'; return 1
+    fi
+    if (( vrc != 0 && vrc != 2 )); then
+        ui_warn '节点归属不明或链接无法核实，已取消删除。'
+        return 1
+    fi
+    name=$NX_LINK_TAG
+    if (( vrc == 2 )); then
+        ui_warn "链接 ${link##*/} 与当前客户端配置不匹配，未改动任何运行中配置。"
+        nx_confirm "仅清理失效旧链接 ${link##*/}？（不修改任何客户端配置或服务）" || return 0
+        nx_with_lock _nx_tsubasa_unlink "$link"
+        return $?
+    fi
+    if [[ -z $expected ]]; then expected=$(nx_signature "$(nx_tsubasa_peers)") || return 1; fi
+    if [[ $NX_LINK_TOTAL == 1 ]]; then
+        nx_confirm "这是 tsubasa 的最后一个客户端 ${name}，将同时卸载 tsubasa 服务。" || return 0
+    else
+        nx_confirm "删除 tsubasa 客户端 ${name}？（服务会重启，其余客户端短暂断开）" || return 0
+    fi
+    nx_with_lock _nx_tsubasa_delete_confirmed "$link" "$expected" "$name"
+}
+
+_nx_tsubasa_unlink() {
+    local link=$1 base=${1##*/} name
+    [[ $base =~ ^tsubasa_([a-z0-9][a-z0-9-]{0,31})\.txt$ ]] || return 1
+    name=${BASH_REMATCH[1]}
+    nx_verify_node_link "$link"; local vrc=$?
+    [[ $vrc == 2 ]] || { ui_warn '链接状态已变化，已取消清理。'; return 1; }
+    if nx_tsubasa_clients | grep -Fxq "$name"; then
+        ui_warn '该客户端仍在配置中，已取消清理。'; return 1
+    fi
+    nx_remove "$link" && ui_ok "已清理失效旧链接 ${base}"
+}
+
+# List the gateway / fake-TCP rules and the TUN device tsubasa leaves behind.
+# One line per leftover: "iptables <table> <rule>", "nft <family> <table>", "link tsub0".
+nx_tsubasa_residue() {
+    local rule family table
+    if command -v iptables >/dev/null 2>&1; then
+        while IFS= read -r rule; do
+            [[ -n $rule ]] && printf 'iptables nat %s\n' "$rule"
+        done < <(iptables -t nat -S 2>/dev/null | grep -E -- '--comment "?tsubasa-gw"?( |$)' || true)
+        while IFS= read -r rule; do
+            [[ -n $rule ]] && printf 'iptables filter %s\n' "$rule"
+        done < <(iptables -S 2>/dev/null | grep -E -- '--comment "?tsubasa-gw"?( |$)' || true)
+        while IFS= read -r rule; do
+            [[ -n $rule ]] && printf 'iptables filter %s\n' "$rule"
+        done < <(iptables -S 2>/dev/null | grep -E -- '--comment "?tsubasa-faketcp-rst-drop"?( |$)' || true)
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        while read -r family table; do
+            case "$table" in
+                tsubasa_gw|tsubasa_gw_*|tsubasa_faketcp_*) printf 'nft %s %s\n' "$family" "$table" ;;
+            esac
+        done < <(nft list tables 2>/dev/null | awk '{print $2, $3}' || true)
+    fi
+    [[ ! -e /sys/class/net/tsub0 ]] || printf 'link %s\n' tsub0
 }

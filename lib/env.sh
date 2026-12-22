@@ -52,8 +52,8 @@ nx_prepare_dirs() {
 install_base_deps() {
     [[ "$BASE_DEPS_DONE" == "true" ]] && return 0
 
-    local missing=0
-    for cmd in curl jq unzip openssl ss; do
+    local missing=0 cmd
+    for cmd in curl jq unzip openssl ss ip tar; do
         command -v "$cmd" >/dev/null 2>&1 || { missing=1; break; }
     done
     if [[ $missing -eq 0 ]]; then
@@ -61,7 +61,7 @@ install_base_deps() {
         return 0
     fi
 
-    local cmd=""
+    cmd=""
     case "$PKG_MGR" in
         apt)
             cmd="export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a && apt-get update -qq && apt-get install -y -qq curl wget jq tar unzip openssl ca-certificates iproute2 iptables chrony"

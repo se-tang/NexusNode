@@ -24,6 +24,7 @@ run_doctor() {
         if ui_service_active "$svc"; then ui_ok "$core 运行中"
         else ui_warn "$core 未运行"; failed=1; fi
     done
+    if declare -F ts_doctor >/dev/null; then ts_doctor "$fix" || failed=1; fi
     ui_rule
     nx_tune_status
     return "$failed"

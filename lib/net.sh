@@ -108,6 +108,13 @@ nx_probe_auto_port() {
     local port=$1 cfg field rc=0
     is_port_in_use "$port" || rc=$?
     (( rc == 1 )) || return "$rc"
+    cfg="$NEXUS_DIR/tsubasa/exit.toml"
+    if [[ -e $cfg || -L $cfg ]]; then
+        local udp tcp
+        nx_owned "$cfg" && udp=$(nx_tsubasa_port) || return 2
+        tcp=$(nx_tsubasa_field "$cfg" tcp-listen || true)
+        if [[ $udp == "$port" || $tcp == ":$port" ]]; then return 0; fi
+    fi
     for field in port listen_port; do
         if [[ $field == port ]]; then cfg="$NEXUS_DIR/xray/config.json"; else cfg="$NEXUS_DIR/sing-box/config.json"; fi
         [[ -e $cfg || -L $cfg ]] || continue

@@ -49,7 +49,7 @@ download_and_exec() {
 }
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [[ -z "$DIR" || ! -f "$DIR/nexus.sh" || ! -f "$DIR/lib/ui.sh" || ! -f "$DIR/core/xray.sh" || ! -f "$DIR/core/singbox.sh" ]]; then
+if [[ -z "$DIR" || ! -f "$DIR/nexus.sh" || ! -f "$DIR/lib/ui.sh" || ! -f "$DIR/core/xray.sh" || ! -f "$DIR/core/singbox.sh" || ! -f "$DIR/core/tsubasa.sh" ]]; then
     if [[ ${1:-} == uninstall || ${1:-} == rm ]]; then
         [[ -f $INSTALL_DIR/lib/cleanup.sh ]] || { echo '未找到受管理的安装，已保留旧版资源。'; exit 1; }
         exec bash "$INSTALL_DIR/nexus.sh" "$@"

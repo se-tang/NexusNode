@@ -38,6 +38,7 @@ source_all() {
     source "$repo/modules/tune.sh"
     source "$repo/core/xray.sh"
     source "$repo/core/singbox.sh"
+    source "$repo/core/tsubasa.sh"
 }
 
 make_mock_xray() {

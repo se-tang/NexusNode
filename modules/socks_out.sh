@@ -475,12 +475,16 @@ configure_socks_outbound() {
 
     local scope="$scope_arg"
     if [[ -z "$scope" ]]; then
-        local idx
+        local idx n=0
+        local -a pickable=()
         nx_node_inventory
         if (( ${#NX_NAMES[@]} )); then
             printf "\n  ${C_BOLD}[选择应用出口的节点]${C_RESET}\n"
             for idx in "${!NX_NAMES[@]}"; do
-                printf "  ${C_GREEN}%d.${C_RESET} %s\n" "$((idx+1))" "${NX_NAMES[idx]}"
+                # tsubasa clients carry no SOCKS5 tag; they are not offered here.
+                [[ -n ${NX_TAGS[idx]} ]] || continue
+                pickable+=("$idx")
+                printf "  ${C_GREEN}%d.${C_RESET} %s\n" "$((++n))" "${NX_NAMES[idx]}"
             done
         fi
         printf "  ${C_GRAY}直接回车 = 全部节点 (含以后新建) · 也可输入 xray / singbox${C_RESET}\n"
@@ -490,7 +494,8 @@ configure_socks_outbound() {
             scope="all"
         elif [[ "$pick" == "xray" || "$pick" == "singbox" ]]; then
             scope="$pick"
-        elif idx=$(ui_menu_index "$pick" "${#NX_NAMES[@]}"); then
+        elif idx=$(ui_menu_index "$pick" "${#pickable[@]}"); then
+            idx=${pickable[idx]}
             scope=${NX_TAGS[idx]}
             if [[ -z $scope ]] || ! _nx_validate_cli_scope_exists "$scope"; then
                 ui_err '无法确认该节点的唯一标识，请刷新列表后重试。'
