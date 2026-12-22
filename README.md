@@ -47,7 +47,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 
 回车选择该列的**粗体项**。Xray-core 的第 3–6 项需要自有域名。
 
-🟢 <kbd>3</kbd> → <kbd>1</kbd>　用 tsubasa 部署 **UDP + 混淆** 隧道出口，客户端用 yamabiko。首次部署手填 UDP 端口；双入口（`3 → 2`）再填 TCP 端口。NAT 主机请填服务商分配的端口。
+🟢 <kbd>3</kbd> → <kbd>1</kbd>　用 tsubasa 部署 **UDP + 混淆** 隧道出口，客户端用 yamabiko。面板回车默认随机填入端口；NAT 主机请填服务商分配的端口。
 
 <details>
 <summary>🟢 tsubasa 是什么？四种模式怎么选？</summary>

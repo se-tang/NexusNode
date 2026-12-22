@@ -859,9 +859,9 @@ test_13_tui_ports() (
     [[ ! -e $(nx_tsubasa_exit) ]]
     reject tui_tsubasa_deploy dual <<< '47776' > "$menu"
     [[ ! -e $(nx_tsubasa_exit) ]]
-    tui_tsubasa_menu <<< $'2\n\nabc\n65536\n047776\n47776\n\n47776\n47777\n' > "$menu"
+    tui_tsubasa_menu <<< $'2\nabc\n65536\n047776\n47776\n47776\n47777\n' > "$menu"
     [[ ! -e $NX_RUN/probed ]]
-    is "$(grep -c '请输入 1–65535' "$menu")" 5; grep -Fq '不同的端口' "$menu"
+    is "$(grep -c '请输入 1–65535' "$menu")" 3; grep -Fq '不同的端口' "$menu"
     grep -Fq '将使用 UDP 47776 · TCP 47777' "$menu"
     none grep 'tsubasa://' "$menu"; grep -Fq '5 → 3 → 4' "$menu"
     is "$(nx_tsubasa_port)" 47776
@@ -877,13 +877,21 @@ test_13_tui_ports() (
         setup_tsubasa_case r13-defaults
         install_base_deps() { :; }
         deploy_tsubasa_node() { printf '%s/%s/%s\n' "$1" "$2" "$8" > "$NX_RUN/selected"; }
-        local n
+        local n udp tcp
         for n in 1 3 4; do
             tui_tsubasa_menu <<< "$n"$'\n47780\n' > "$menu"
             grep -Fq '/47780/' "$NX_RUN/selected"; none grep 'TCP 监听端口' "$menu"
         done
-        tui_tsubasa_menu <<< $'2\n443\n\n47779\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'dual/443/47779'
-        tui_tsubasa_menu <<< $'3\n\n47778\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'quic/47778/'
+        # Pressing Enter directly fills a valid random high port without probing
+        tui_tsubasa_menu <<< $'1\n\n' > "$menu"
+        IFS=/ read -r _ udp tcp < "$NX_RUN/selected"
+        ts_valid_port "$udp"; [[ -z $tcp ]]
+        grep -Fq '随机 ' "$menu"
+        tui_tsubasa_menu <<< $'2\n\n\n' > "$menu"
+        IFS=/ read -r _ udp tcp < "$NX_RUN/selected"
+        ts_valid_port "$udp"; ts_valid_port "$tcp"; [[ $udp != "$tcp" ]]
+        tui_tsubasa_menu <<< $'2\n443\n47779\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'dual/443/47779'
+        tui_tsubasa_menu <<< $'3\n47778\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'quic/47778/'
         [[ ! -e $NX_RUN/probed ]]
     )
     echo 'PASS: 13'

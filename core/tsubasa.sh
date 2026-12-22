@@ -879,11 +879,16 @@ ts_valid_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
 }
 
-# Use the assigned ports as entered. The service bind and health check decide success.
+# Default to a random high port (no host port probe). Pressing Enter uses it directly;
+# typing a port overrides it for NAT/assigned ranges; typing 0 cancels.
 ts_ask_deploy_port() {
-    local proto=$1 out_var=$2 exclude=${3:-} value
+    local proto=$1 out_var=$2 exclude=${3:-} def_port value
     while :; do
-        ui_ask "$proto 监听端口（1–65535，0 取消）" '' value || return 1
+        def_port=$(( RANDOM % 50000 + 10000 ))
+        [[ $def_port != "$exclude" ]] && break
+    done
+    while :; do
+        ui_ask "$proto 监听端口（1–65535，0 取消）" "$def_port" value "随机" || return 1
         [[ $value != 0 ]] || return 2
         ts_valid_port "$value" || { ui_warn '请输入 1–65535 之间的端口号，不含前导零。'; continue; }
         if [[ $value == "$exclude" ]]; then ui_warn 'TCP 和 UDP 需使用不同的端口。'; continue; fi
