@@ -78,12 +78,10 @@ tsubasa 采用 PolyForm Noncommercial 1.0.0 许可：非商业使用免费，商
 
 <a id="panel"></a>
 
-## `nx` 主面板
-
-主菜单按 `1` 部署 Xray-core、`2` 部署 sing-box、`3` 部署 tsubasa。下图展示 Xray-core 和 sing-box 的运行状态，菜单编号以当前面板为准。
+## `nx` 三核面板
 
 <p align="center">
-  <img src="./assets/terminal.png" width="720" alt="NexusNode 主面板，两套内核同时运行，共保存 3 个节点" />
+  <img src="./assets/terminal.png" width="720" alt="NexusNode 主面板，三套内核同时运行，共保存 5 个节点" />
 </p>
 
 <p align="center"><a href="./assets/terminal-mobile.png">📱 手机 SSH</a>　·　<a href="./assets/terminal-update.png">🔄 更新页面</a></p>
