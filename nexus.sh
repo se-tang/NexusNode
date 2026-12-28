@@ -113,35 +113,30 @@ upgrade_cores() {
 # Verify the selected file against the same inventory snapshot before export.
 # Only the payload goes to stdout on success; no lock is held during user input.
 node_export() {
-    local key=$1 file=$2 expected=$3 pref=$4
+    local key=$1 file=$2 expected=$3
     nx_verify_node_link "$file" && [[ $NX_LINK_KEY == "$key" && $(nx_signature "$NX_LINK_CFG") == "$expected" ]] || {
         ui_warn '节点已变化或无法核实，请刷新后重试。'; return 1
     }
     if [[ $key == tsubasa ]]; then
-        ts_show_client "$NX_LINK_TAG" "$pref"
+        ts_show_client "$NX_LINK_TAG"
     else
         cat -- "$file"
     fi
 }
 
 manage_core_nodes() {
-    local key=$1 title=$2 act count index num file expected pref payload kind dual hint prompt default
+    local key=$1 title=$2 act count index num file expected payload kind hint prompt default
     kind=链接; [[ $key != tsubasa ]] || kind=配置
     while true; do
         ui_title "节点管理 · $title"
         nx_print_nodes "$key"
-        count=${#NX_NAMES[@]}; dual=0
-        if [[ $key == tsubasa && $count -gt 0 && $(nx_tsubasa_meta "$(nx_tsubasa_exit)" mode 2>/dev/null || true) == dual ]]; then dual=1; fi
+        count=${#NX_NAMES[@]}
         ui_rule
         if (( count )); then
             hint='分享链接'; [[ $key != tsubasa ]] || hint='yamabiko.toml'
             if (( count > 1 )); then ui_info '先选操作，再选节点编号。'; fi
             ui_option 1 "查看 / 复制${kind}" "$hint"
             ui_option 2 "显示${kind}二维码" "$hint"
-            if (( dual )); then
-                ui_option 3 '查看 / 复制 TCP 优先配置' 'yamabiko.toml'
-                ui_option 4 '显示 TCP 优先二维码' '公网 UDP 不通时使用'
-            fi
             ui_option d '删除指定节点' '' danger
         fi
         if (( ${#NX_STALE[@]} )); then ui_option c '清理失效链接'; fi
@@ -161,7 +156,6 @@ manage_core_nodes() {
                 count=${#NX_STALE[@]}
                 for index in "${!NX_STALE[@]}"; do printf '  %d. %s\n' "$((index+1))" "${NX_STALE[index]##*/}"; done ;;
             1|2|d) ;;
-            3|4) if (( ! dual )); then ui_warn '当前没有 TCP 回退入口。'; ui_pause; continue; fi ;;
             *) ui_warn '无效选项'; ui_pause; continue ;;
         esac
         if (( ! count )); then ui_warn '没有可操作的记录。'; ui_pause; continue; fi
@@ -187,13 +181,12 @@ manage_core_nodes() {
             nx_delete_node "$file" "$expected" d || ui_pause
             continue
         fi
-        pref=''; [[ $act != 3 && $act != 4 ]] || pref=--tcp
-        if [[ $act == 2 || $act == 4 ]]; then ui_qr_dependency || { ui_pause; continue; }; fi
-        if ! payload=$(nx_with_lock node_export "$key" "$file" "$expected" "$pref"); then
+        if [[ $act == 2 ]]; then ui_qr_dependency || { ui_pause; continue; }; fi
+        if ! payload=$(nx_with_lock node_export "$key" "$file" "$expected"); then
             ui_warn '无法读取节点，请检查配置后重试。'; ui_pause; continue
         fi
-        ui_title "$title · ${NX_NAMES[index]#"${key}_"}${pref:+ · TCP 优先}"
-        if [[ $act == 2 || $act == 4 ]]; then
+        ui_title "$title · ${NX_NAMES[index]#"${key}_"}"
+        if [[ $act == 2 ]]; then
             if [[ $key == tsubasa ]]; then
                 ui_print_qr "$payload" toml || :
             else
@@ -234,7 +227,7 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   nexus add xray [模式]              部署 Xray (vision | xhttp | tcp-tls | ws-tls | grpc-tls | trojan)
   nexus add singbox [模式]           部署 sing-box (reality | hy2 | tuic | anytls | ss2022 | mixed)
   nexus add hy2                      快捷部署 sing-box Hysteria 2 (支持端口跳跃)
-  nexus add tsubasa [模式] --port <端口>  部署 tsubasa 隧道出口 (udp | dual | quic | faketcp)
+  nexus add tsubasa [模式] --port <端口>  部署 tsubasa 隧道出口 (udp | quic | faketcp)
   nexus add tsubasa-client <名称>     为已部署的 tsubasa 新增一个客户端
   nexus warp [enable|disable]        一键开启或关闭 Cloudflare WARP AI/流媒体自动分流
   nexus socks [set <链接>|off]       设置或清除自定义 SOCKS5 落地出口 (默认全部节点)
@@ -243,7 +236,7 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   nexus tune bbr|mild|fast|udp       预览调优方案并确认
   nexus upgrade [xray|singbox|geo|tsubasa]  默认不升级 tsubasa；需单独指定并确认
   nexus links                        输出 Xray / sing-box 链接及 tsubasa 配置导出提示
-  nexus links tsubasa [名称] [--tcp] [--qr]  查看配置或二维码（单客户端免填名称）
+  nexus links tsubasa [名称] [--qr]  查看配置或二维码（单客户端免填名称）
   nexus rm [xray|singbox|tsubasa]    单独卸载指定内核的服务与配置
   nexus uninstall                    卸载本机已登记的 NexusNode 资源
 
@@ -256,7 +249,6 @@ NexusNode v2.0 - 极简零噪多内核代理部署与运维工具
   --hop <起始:结束|off>              Hy2 新建默认关闭，重装默认保留原设置
   --subnet <网段>                    tsubasa 隧道网段 (默认 10.9.0.1/24，冲突时自动换)
   --client <名称>                    tsubasa 首个客户端名称 (默认 node1)
-  --tcp-port <端口>                  tsubasa dual 模式的 TCP 回退端口 (必填)
   --look-site <域名[:端口]>          tsubasa quic 模式的伪装站点 (默认 www.kernel.org:443)
   --max-rate <速率>                  tsubasa 出口限速 (如 100M、1G)
 EOF
@@ -273,7 +265,7 @@ handle_cli_args() {
             local core="${1:-}"
             shift || true
             local mode="" port="" sni="" hop="" sni_mode="" sni_region="" policy=create
-            local tcp_port="" look_site="" subnet="" client="" max_rate=""
+            local look_site="" subnet="" client="" max_rate=""
 
             if [[ "$core" == "xray" ]]; then
                 mode="vision"
@@ -303,11 +295,11 @@ handle_cli_args() {
             elif [[ "$core" == "tsubasa" ]]; then
                 mode="udp"
                 if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
-                    if [[ "$1" =~ ^(udp|dual|quic|faketcp)$ ]]; then
+                    if [[ "$1" =~ ^(udp|quic|faketcp)$ ]]; then
                         mode="$1"
                         shift
                     else
-                        ui_err "未知 tsubasa 模式: ${1} (可选: udp | dual | quic | faketcp)"
+                        ui_err "未知 tsubasa 模式: ${1} (可选: udp | quic | faketcp)"
                         return 1
                     fi
                 fi
@@ -329,7 +321,7 @@ handle_cli_args() {
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --replace) policy=replace; shift ;;
-                    --port|--sni|--sni-mode|--sni-region|--hop|--tcp-port|--look-site|--subnet|--client|--max-rate)
+                    --port|--sni|--sni-mode|--sni-region|--hop|--look-site|--subnet|--client|--max-rate)
                         if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == --* ]]; then
                             ui_err "选项 ${1} 缺少有效参数值。"
                             return 1
@@ -340,7 +332,6 @@ handle_cli_args() {
                             --sni-mode)   sni_mode="$2" ;;
                             --sni-region) sni_region="$2" ;;
                             --hop)        hop="$2" ;;
-                            --tcp-port)   tcp_port="$2" ;;
                             --look-site)  look_site="$2" ;;
                             --subnet)     subnet="$2" ;;
                             --client)     client="$2" ;;
@@ -355,8 +346,8 @@ handle_cli_args() {
                 esac
             done
 
-            if [[ $core != tsubasa && -n $subnet$client$tcp_port$look_site$max_rate ]]; then
-                ui_err '选项 --subnet / --client / --tcp-port / --look-site / --max-rate 仅适用于 tsubasa。'; return 1
+            if [[ $core != tsubasa && -n ${subnet}${client}${look_site}$max_rate ]]; then
+                ui_err '选项 --subnet / --client / --look-site / --max-rate 仅适用于 tsubasa。'; return 1
             fi
             if [[ $policy == replace && -z $port && $core != tsubasa ]]; then
                 ui_err '请用 --port 指定要覆盖的节点端口。'; return 1
@@ -396,8 +387,7 @@ handle_cli_args() {
 
             if [[ $core == tsubasa ]]; then
                 [[ -n $port ]] || { ui_err '请用 --port 指定 UDP 端口。'; return 1; }
-                [[ $mode != dual || -n $tcp_port ]] || { ui_err '双入口请用 --tcp-port 指定 TCP 端口。'; return 1; }
-                [[ $mode == dual || ( -z $sni && -z $tcp_port ) ]] || { ui_err "选项 --sni / --tcp-port 仅适用于 dual 模式。"; return 1; }
+                [[ -z $sni ]] || { ui_err '313.34 不支持独立 TCP 端口或 --sni。'; return 1; }
                 [[ $mode == quic || -z $look_site ]] || { ui_err "选项 --look-site 仅适用于 quic 模式。"; return 1; }
                 ts_require_root && ts_gateway_preflight || return 1
             fi
@@ -405,7 +395,7 @@ handle_cli_args() {
             if [[ "$core" == "xray" ]]; then
                 deploy_xray_node "$mode" "$port" "$sni" "$policy"
             elif [[ "$core" == "tsubasa" ]]; then
-                deploy_tsubasa_node "$mode" "$port" "$subnet" "$client" "$sni" "$look_site" "$max_rate" "$tcp_port" "$policy"
+                deploy_tsubasa_node "$mode" "$port" "$subnet" "$client" "$sni" "$look_site" "$max_rate" '' "$policy"
             else
                 deploy_singbox_node "$mode" "$port" "$hop" "$sni" "$policy"
             fi
@@ -452,7 +442,7 @@ handle_cli_args() {
         links)
             if (( $# == 0 )); then show_all_links
             elif [[ $1 == tsubasa ]]; then shift; ts_links_cli "$@"
-            else ui_err '用法  nx links [tsubasa [名称] [--tcp] [--qr]]'; return 1; fi
+            else ui_err '用法  nx links [tsubasa [名称] [--qr]]'; return 1; fi
             ;;
         rm)
             uninstall_core "${1:-}"

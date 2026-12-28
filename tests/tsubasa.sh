@@ -32,7 +32,7 @@ setup_tsubasa_case() {
     # so ensure_tsubasa_binary is satisfied without touching the network.
     cat > "$NEXUS_BIN/tsubasa-tun" <<'EOF'
 #!/usr/bin/env bash
-[[ $1 == -version ]] && { echo "tsubasa-tun 301.01 (wire protocol 1; go1.27.3 linux/amd64; fec gfni)"; exit 0; }
+[[ $1 == -version ]] && { echo "tsubasa-tun 313.34 (wire protocol 2; go1.27.5 linux/amd64; fec gfni)"; exit 0; }
 exit 0
 EOF
     chmod 755 "$NEXUS_BIN/tsubasa-tun"; nx_record "$NEXUS_BIN/tsubasa-tun"
@@ -83,7 +83,7 @@ EOF
 #     link / snippet pair that goes with it.
 # ============================================================================
 test_01_render() {
-    echo "--- Test 01: exit.toml / peers.toml / link / snippet for all four modes"
+    echo "--- Test 01: exit.toml / peers.toml / link / snippet for three current modes and legacy dual migration"
     local mode port sni look tcp f
     for mode in udp dual quic faketcp; do
         (
@@ -126,19 +126,10 @@ test_01_render() {
                     is "$(sed -n 2p <<< "$link")" "tsubasa://$PASS@192.0.2.1:15443?transport=tcp&sni=www.kernel.org#node1-tcp"
                     # yamabiko refuses duplicate node names, so the two lines differ in name.
                     [[ $(grep -c '^tsubasa://' <<< "$link") == 2 ]]
-                    [[ $(sed -n 's/.*#\(.*\)$/\1/p' <<< "$link" | sort -u | wc -l) == 2 ]]
-                    # What the real yamabiko enforces: a one-line array, and
-                    # tcp-insecure as a top-level key before the first [table].
-                    grep -q '^tcp-insecure = true$' <<< "$snippet"
-                    none grep -q '^nodes = \[$' <<< "$snippet"
-                    is "$(grep -c '^nodes = \[.*\]$' <<< "$snippet")" 1
-                    local tcp_line table_line
-                    tcp_line=$(grep -n '^tcp-insecure' <<< "$snippet" | cut -d: -f1)
-                    table_line=$(grep -n '^\[' <<< "$snippet" | head -n 1 | cut -d: -f1)
-                    (( tcp_line < table_line )) || { echo "tcp-insecure (line $tcp_line) is not before the first table (line $table_line)" >&2; exit 1; }
-                    # Both links are in that one array, and it is not under [obfs].
-                    is "$(grep -o 'tsubasa://' <<< "$snippet" | wc -l)" 2
-                    none grep -q 'obfs.tcp-insecure' <<< "$snippet" ;;
+                    none grep -E 'tcp-insecure|transport=tcp' <<< "$snippet"
+                    is "$(grep -o 'tsubasa://' <<< "$snippet" | wc -l)" 1
+                    grep -Fxq 'active = "node1"' <<< "$snippet"
+                    reject ts_render_client_snippet dual node1 10.9.0.3 10.9.0.1/24 "$link" --tcp >/dev/null ;;
                 quic)
                     is "$link" "tsubasa://$PASS@192.0.2.1:15399?look=quic&sni=www.kernel.org#node1"
                     # look and obfs are mutually exclusive in yamabiko.
@@ -475,7 +466,7 @@ test_06_rollback() {
         local unit_before; unit_before=$(nx_signature "$unit")
         ts_service_healthy() { return 1; }
         nx_confirm() { :; }
-        reject deploy_tsubasa_node dual 15399 '' node1 www.kernel.org '' '' 15443 replace > "$NX_RUN/out2"
+        reject deploy_tsubasa_node udp 15398 '' node1 '' '' '' '' replace > "$NX_RUN/out2"
         grep -q '已撤销本次 tsubasa 部署' "$NX_RUN/out2"
         is "$(nx_signature "$(nx_tsubasa_peers)")" "$before"
         is "$(nx_signature "$unit")" "$unit_before"
@@ -512,7 +503,7 @@ test_06_rollback() {
         local unit_before; unit_before=$(nx_signature "$unit")
         ts_service_healthy() { return 1; }
         nx_confirm() { :; }
-        reject deploy_tsubasa_node dual 15399 '' node1 www.kernel.org '' '' 15443 replace > "$NX_RUN/out2"
+        reject deploy_tsubasa_node udp 15398 '' node1 '' '' '' '' replace > "$NX_RUN/out2"
         is "$(nx_signature "$unit")" "$unit_before"
         is "$(nx_tsubasa_meta "$(nx_tsubasa_exit)" mode)" udp
         nx_verify_node_link "$NEXUS_DIR/links/tsubasa_node1.txt"
@@ -529,7 +520,7 @@ test_07_uninstall_preflight() {
     (
         setup_tsubasa_case r07
         local L="$NEXUS_DIR/links"
-        deploy_tsubasa_node dual 15399 '' node1 www.kernel.org '' '' 15443 create > /dev/null
+        deploy_tsubasa_node udp 15398 '' node1 '' '' '' '' create > /dev/null
         add_tsubasa_client node2 > /dev/null
         # Everything the panel would create on a real host.
         local f
@@ -590,6 +581,9 @@ test_09_release() (
     echo '--- Test 09: offline release, checksum, upgrade and rollback'
     setup_tsubasa_case r09
     deploy_tsubasa_node udp 15300 '' node1 >/dev/null
+    is "$TSUBASA_VERSION" 313.34
+    is "$(ts_pinned_hash "$(ts_asset_name amd64)")" 3b021ad7aa36b9c31b0aa3940bccf31f66a40106e9891218618b9243a04ea95b
+    is "$(ts_pinned_hash "$(ts_asset_name arm64)")" 3bb2efcc7d868d6e393a38afd4812283125e4a2b50091b2f426eaf07389f7654
     # Restore the real download path, replacing only network I/O and the pin
     # for our synthetic archive. The fixture has no executable bit in tar.
     eval "$(awk '/^ts_download\(\)/,/^}/' "$repo/core/tsubasa.sh")"
@@ -617,7 +611,17 @@ test_09_release() (
         printf '%s *%s\n' "$hash" "$asset" > "$work/$sums"
         if [[ ${corrupt:-} == yes ]]; then echo bad >> "$work/$asset"; fi
     }
-    sed -i 's/301.01/300.07/' "$bin"; nx_record "$bin"
+    # Recreate an owned 301.01 dual deployment, including two distinct clients.
+    add_tsubasa_client tablet >/dev/null
+    local cfg link name peers_sig
+    cfg=$(nx_tsubasa_exit); peers_sig=$(nx_signature "$(nx_tsubasa_peers)")
+    ts_render_exit "$cfg" dual 15300 10.9.0.1/24 www.kernel.org '' '' 15443; nx_record "$cfg"
+    for name in node1 tablet; do
+        link="$NEXUS_DIR/links/tsubasa_$name.txt"
+        ts_render_link dual 192.0.2.1 15300 "$(nx_tsubasa_client_field "$name" password)" "$name" www.kernel.org '' 15443 > "$link"; nx_record "$link"
+    done
+    for name in cert key; do link="$NEXUS_DIR/tsubasa/certs/$name.pem"; echo fixture > "$link"; nx_record "$link"; done
+    sed -i 's/313.34/300.07/' "$bin"; nx_record "$bin"
     nx_confirm() { :; }
     local before old_license corrupt=yes
     before=$(nx_signature "$bin"); old_license=$(nx_signature "$lic/LICENSE")
@@ -631,15 +635,29 @@ test_09_release() (
         grep -q '固定的摘要不符' "$NX_RUN/out"
         is "$(nx_signature "$bin")" "$before"
     )
+    (
+        ts_check_config() { return 1; }
+        reject upgrade_tsubasa_binary > "$NX_RUN/out"
+        is "$(nx_signature "$bin")" "$before"
+        is "$(nx_tsubasa_meta "$cfg" mode)" dual
+        nx_verify_node_link "$NEXUS_DIR/links/tsubasa_tablet.txt"
+    )
     ts_service_healthy() { [[ $(ts_version "$bin") == 300.07 ]]; }
     reject upgrade_tsubasa_binary > "$NX_RUN/out"
     grep -q '已恢复原版本' "$NX_RUN/out"
     is "$(nx_signature "$bin")" "$before"; is "$(nx_signature "$lic/LICENSE")" "$old_license"
+    is "$(nx_tsubasa_meta "$cfg" mode)" dual; nx_verify_node_link "$NEXUS_DIR/links/tsubasa_tablet.txt"
     nx_owned "$bin"; ts_licenses_present
     ts_service_healthy() { :; }
     upgrade_tsubasa_binary > "$NX_RUN/out"
     is "$(ts_version "$bin")" "$TSUBASA_VERSION"; is "$(<"$lic/LICENSE")" new
     nx_owned "$bin"; ts_licenses_present
+    is "$(nx_tsubasa_meta "$cfg" mode)" udp; none grep 'tcp-' "$cfg"
+    is "$(nx_signature "$(nx_tsubasa_peers)")" "$peers_sig"
+    for name in node1 tablet; do
+        link="$NEXUS_DIR/links/tsubasa_$name.txt"; nx_verify_node_link "$link"
+        is "$(wc -l < "$link")" 1; grep -Fq ':15300?obfs=tls' "$link"
+    done
     none compgen -G "$NX_STATE/download.*"
     # A failed file restore must retain the snapshots for manual review.
     (
@@ -694,7 +712,7 @@ test_10_cli() (
     print_cli_help > "$NX_RUN/help"
     grep -F -- '--look-site' "$NX_RUN/help" | grep -Fq "(默认 $TSUBASA_DEFAULT_LOOK_SITE)"
     local args
-    for args in '' 'phone' '--qr' 'phone --tcp'; do
+    for args in '' 'phone' '--qr'; do
         local rc=0
         handle_cli_args links tsubasa $args > "$NX_RUN/not-installed" || rc=$?
         is "$rc" 1; grep -Fq 'tsubasa 尚未部署。' "$NX_RUN/not-installed"
@@ -708,33 +726,30 @@ test_10_cli() (
     reject handle_cli_args add tsubasa dual --port 443 >/dev/null
     reject handle_cli_args add tsubasa dual --port 443 --tcp-port 443 >/dev/null
     reject handle_cli_args add tsubasa dual --port 443 --tcp-port 65536 >/dev/null
-    handle_cli_args add tsubasa dual --port 443 --tcp-port 23456 --client phone --sni example.org > "$NX_RUN/card"
-    is "$(nx_tsubasa_field "$(nx_tsubasa_exit)" tcp-listen)" :23456
-    nx_probe_auto_port 443; nx_probe_auto_port 23456; reject nx_probe_auto_port 23888
+    reject handle_cli_args add tsubasa dual --port 443 --tcp-port 23456 --client phone --sni example.org >/dev/null
+    reject handle_cli_args add tsubasa udp --port 443 --tcp-port 23456 >/dev/null
+    handle_cli_args add tsubasa udp --port 443 --client phone > "$NX_RUN/card"
+    none grep 'tcp-listen' "$(nx_tsubasa_exit)"
+    nx_probe_auto_port 443; reject nx_probe_auto_port 23456; reject nx_probe_auto_port 23888
     handle_cli_args links tsubasa phone > "$NX_RUN/profile"
     grep -Fq 'active = "phone"' "$NX_RUN/profile"
     grep -Fq 'tun-addr = "10.9.0.2/24"' "$NX_RUN/profile"
-    grep -Fq '#phone-tcp' "$NX_RUN/profile"
-    handle_cli_args links tsubasa phone --tcp > "$NX_RUN/profile-tcp"
-    sed 's/^active = "phone"$/active = "phone-tcp"/' "$NX_RUN/profile" | cmp - "$NX_RUN/profile-tcp"
+    none grep -E 'tcp-insecure|transport=tcp' "$NX_RUN/profile"
+    reject handle_cli_args links tsubasa phone --tcp >/dev/null
     tui_tsubasa_menu <<< 0 > "$NX_RUN/deploy-menu"
     none grep -E '显示.*二维码|查看.*配置$|tsubasa://' "$NX_RUN/deploy-menu"
     show_all_links > "$NX_RUN/all"
     grep -Fq 'nx links tsubasa phone' "$NX_RUN/all"; none grep 'tsubasa://' "$NX_RUN/all"
     manage_nodes_menu <<< $'3\n0\n0' > "$NX_RUN/ts-menu"
     grep -q '1. phone' "$NX_RUN/ts-menu"; none grep 'tsubasa://' "$NX_RUN/ts-menu"
-    manage_nodes_menu <<< $'3\n3\n0\n0\n0' > "$NX_RUN/tui-tcp"
-    grep -Fxq 'active = "phone-tcp"' "$NX_RUN/tui-tcp"
-    none grep '客户端名称' "$NX_RUN/tui-tcp"
-    handle_cli_args links tsubasa --tcp | cmp - "$NX_RUN/profile-tcp"
+    none grep 'TCP 优先' "$NX_RUN/ts-menu"
+    reject handle_cli_args links tsubasa --tcp >/dev/null
     qrencode() { [[ $* == '-l M -m 4 -t ANSIUTF8' ]] || return 1; cat > "$NX_RUN/qr-stdin"; echo QRTEST; }
-    handle_cli_args links tsubasa --qr --tcp > "$NX_RUN/art"
-    sed '/^#/d' "$NX_RUN/profile-tcp" | cmp - "$NX_RUN/qr-stdin"
+    handle_cli_args links tsubasa --qr > "$NX_RUN/art"
+    sed '/^#/d' "$NX_RUN/profile" | cmp - "$NX_RUN/qr-stdin"
     none grep 'tsubasa://' "$NX_RUN/art"
     manage_nodes_menu <<< $'3\n2\n\n0\n0' > "$NX_RUN/tui-qr"
     sed '/^#/d' "$NX_RUN/profile" | cmp - "$NX_RUN/qr-stdin"
-    manage_nodes_menu <<< $'3\n4\n\n0\n0' > "$NX_RUN/tui-qr"
-    sed '/^#/d' "$NX_RUN/profile-tcp" | cmp - "$NX_RUN/qr-stdin"
     grep -Fxq QRTEST "$NX_RUN/tui-qr"
     reject handle_cli_args links tsubasa phone --wrong >/dev/null
     reject handle_cli_args links tsubasa missing >/dev/null
@@ -751,18 +766,18 @@ test_10_cli() (
     grep -Fxq 'active = "phone"' "$NX_RUN/multi"
     manage_nodes_menu <<< $'3\n1\n0\n0\n0' > "$NX_RUN/multi"
     none grep 'tsubasa://' "$NX_RUN/multi"
-    manage_nodes_menu <<< $'3\n4\n2\n\n0\n0' > "$NX_RUN/multi-qr"
-    handle_cli_args links tsubasa tablet --tcp | sed '/^#/d' | cmp - "$NX_RUN/qr-stdin"
+    manage_nodes_menu <<< $'3\n2\n2\n\n0\n0' > "$NX_RUN/multi-qr"
+    handle_cli_args links tsubasa tablet | sed '/^#/d' | cmp - "$NX_RUN/qr-stdin"
     none grep 'tsubasa://' "$NX_RUN/multi-qr"
     ( nx_delete_node() { is "${1##*/}" tsubasa_tablet.txt; is "$2" "$(nx_signature "$(nx_tsubasa_peers)")"; is "$3" d; touch "$NX_RUN/deleted"; }
       manage_nodes_menu <<< $'3\nd\n2\n0\n0' >/dev/null; [[ -e $NX_RUN/deleted ]] )
     nx_confirm() { :; }
-    local cert="$NEXUS_DIR/tsubasa/certs/cert.pem" sig
-    sig=$(nx_signature "$cert")
+    local cfg sig
+    cfg=$(nx_tsubasa_exit); sig=$(nx_signature "$cfg")
     ts_service_healthy() { return 1; }
-    reject handle_cli_args add tsubasa dual --port 15300 --tcp-port 15443 --replace > "$NX_RUN/out"
-    is "$(nx_signature "$cert")" "$sig"
-    nx_owned "$cert"; nx_verify_node_link "$NEXUS_DIR/links/tsubasa_tablet.txt"
+    reject handle_cli_args add tsubasa udp --port 15300 --replace > "$NX_RUN/out"
+    is "$(nx_signature "$cfg")" "$sig"
+    nx_owned "$cfg"; nx_verify_node_link "$NEXUS_DIR/links/tsubasa_tablet.txt"
     ui_service_active() { [[ $1 == nexus-tsubasa ]]; }
     ui_header > "$NX_RUN/header"; grep -q '单核运行' "$NX_RUN/header"
     ui_service_active() { [[ $1 == nexus-xray ]]; }
@@ -855,30 +870,28 @@ test_13_tui_ports() (
     local menu="$NX_RUN/ports" current="$NX_RUN/current"
     tui_tsubasa_menu <<< $'1\n0\n' > "$menu"
     [[ ! -e $(nx_tsubasa_exit) ]]
-    tui_tsubasa_menu <<< $'2\n47776\n0\n' > "$menu"
-    [[ ! -e $(nx_tsubasa_exit) ]]
     reject tui_tsubasa_deploy dual <<< '47776' > "$menu"
     [[ ! -e $(nx_tsubasa_exit) ]]
-    tui_tsubasa_menu <<< $'2\nabc\n65536\n047776\n47776\n47776\n47777\n' > "$menu"
+    tui_tsubasa_menu <<< $'1\nabc\n65536\n047776\n47776\n' > "$menu"
     [[ ! -e $NX_RUN/probed ]]
-    is "$(grep -c '请输入 1–65535' "$menu")" 3; grep -Fq '不同的端口' "$menu"
-    grep -Fq '将使用 UDP 47776 · TCP 47777' "$menu"
-    none grep 'tsubasa://' "$menu"; grep -Fq '5 → 3 → 4' "$menu"
+    is "$(grep -c '请输入 1–65535' "$menu")" 3
+    grep -Fq '将使用 UDP 47776' "$menu"
+    none grep -E 'tsubasa://|TCP 优先' "$menu"
     is "$(nx_tsubasa_port)" 47776
-    is "$(nx_tsubasa_field "$(nx_tsubasa_exit)" tcp-listen)" :47777
-    ts_show_client node1 --tcp > "$current"
+    none grep 'tcp-listen' "$(nx_tsubasa_exit)"
+    ts_show_client node1 > "$current"
     grep -Fq ':47776?obfs=tls#node1' "$current"
-    grep -Fq ':47777?transport=tcp&' "$current"
-    grep -Fxq 'active = "node1-tcp"' "$current"
+    none grep 'transport=tcp' "$current"
+    grep -Fxq 'active = "node1"' "$current"
     qrencode() { cat > "$NX_RUN/qr-ports"; echo QRTEST; }
-    manage_nodes_menu <<< $'3\n4\n\n0\n0' > "$menu"
+    manage_nodes_menu <<< $'3\n2\n\n0\n0' > "$menu"
     sed '/^#/d' "$current" | cmp - "$NX_RUN/qr-ports"
     (
         setup_tsubasa_case r13-defaults
         install_base_deps() { :; }
         deploy_tsubasa_node() { printf '%s/%s/%s\n' "$1" "$2" "$8" > "$NX_RUN/selected"; }
         local n udp tcp
-        for n in 1 3 4; do
+        for n in 1 2 3; do
             tui_tsubasa_menu <<< "$n"$'\n47780\n' > "$menu"
             grep -Fq '/47780/' "$NX_RUN/selected"; none grep 'TCP 端口' "$menu"
         done
@@ -887,11 +900,8 @@ test_13_tui_ports() (
         IFS=/ read -r _ udp tcp < "$NX_RUN/selected"
         ts_valid_port "$udp"; [[ -z $tcp ]]
         grep -Fq '随机 ' "$menu"
-        tui_tsubasa_menu <<< $'2\n\n\n' > "$menu"
-        IFS=/ read -r _ udp tcp < "$NX_RUN/selected"
-        ts_valid_port "$udp"; ts_valid_port "$tcp"; [[ $udp != "$tcp" ]]
-        tui_tsubasa_menu <<< $'2\n443\n47779\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'dual/443/47779'
-        tui_tsubasa_menu <<< $'3\n47778\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'quic/47778/'
+        tui_tsubasa_menu <<< $'2\n47778\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'quic/47778/'
+        tui_tsubasa_menu <<< $'3\n47779\n' > "$menu"; is "$(<"$NX_RUN/selected")" 'faketcp/47779/'
         [[ ! -e $NX_RUN/probed ]]
     )
     echo 'PASS: 13'

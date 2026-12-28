@@ -50,16 +50,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 🟢 <kbd>3</kbd> → <kbd>1</kbd>　用 tsubasa 部署 **UDP + 混淆** 隧道出口，客户端用 yamabiko。面板回车默认随机填入端口；NAT 主机请填服务商分配的端口。
 
 <details>
-<summary>🟢 tsubasa 是什么？四种模式怎么选？</summary>
+<summary>🟢 tsubasa 是什么？三种模式怎么选？</summary>
 
 tsubasa 是 [AFK-in-RL](https://github.com/AFK-in-RL/tsubasa) 写的隧道协议，面向高丢包、乱序、UDP 受限的链路。服务端部署在这台服务器上，客户端用 [yamabiko](https://github.com/AFK-in-RL/yamabiko)。按 <kbd>3</kbd> 进入后选模式：
 
 | 键 | 模式 | 适用场景 |
 | :---: | --- | --- |
 | <kbd>1</kbd> | **UDP + 混淆** | 默认，最省事 |
-| <kbd>2</kbd> | UDP + TCP 回退 | UDP 被完全封锁时改走 TCP |
-| <kbd>3</kbd> | QUIC 伪装 | 端口看起来像访问一个真实站点 |
-| <kbd>4</kbd> | UDP / fake-TCP 自适应 | UDP 不通时自动换 fake-TCP |
+| <kbd>2</kbd> | QUIC 伪装 | 端口看起来像访问一个真实站点 |
+| <kbd>3</kbd> | UDP / fake-TCP 自适应 | UDP 不通时自动换 fake-TCP |
 
 已有部署时，按 `3 → 1` 新增客户端。按 `5 → 3` 查看或复制完整的 `yamabiko.toml`，也可以直接扫码导入。每台设备应使用独立客户端，保留分配的 `tun-addr`。配置含密码，请勿公开。
 
@@ -92,7 +91,6 @@ tsubasa 采用 PolyForm Noncommercial 1.0.0 许可：非商业使用免费，商
 | --- | --- | --- |
 | `1` 查看 / 复制 | 节点分享链接 | 完整 `yamabiko.toml` |
 | `2` 显示二维码 | 节点分享链接 | 完整配置，默认 UDP |
-| `3` / `4` | — | 双入口的 TCP 优先配置 / 二维码 |
 | `d` / `c` | 删除节点 / 清理失效链接 | 删除客户端 / 清理失效记录 |
 | `u` / `x` | 升级 / 卸载当前内核 | 升级 / 卸载 tsubasa |
 
@@ -132,9 +130,9 @@ tsubasa 采用 PolyForm Noncommercial 1.0.0 许可：非商业使用免费，商
 | VLESS · XHTTP | `nx add xray xhttp` |
 | Hysteria 2 | `nx add singbox hy2` |
 | TUIC v5 | `nx add singbox tuic` |
-| tsubasa 出口 | `nx add tsubasa udp --port 47776`，双入口用 `dual --port 47776 --tcp-port 47777` |
+| tsubasa 出口 | `nx add tsubasa udp --port 47776`（313.34，单 UDP 端口） |
 | tsubasa 新增客户端 | `nx add tsubasa-client <名称>` |
-| 查看 tsubasa 客户端配置 | `nx links tsubasa [名称] [--tcp] [--qr]`，单客户端免填名称。面板 `5 → 3 → 2` 显示配置码，`5 → 3 → 4` 显示 TCP 优先配置码 |
+| 查看 tsubasa 客户端配置 | `nx links tsubasa [名称] [--qr]`，单客户端免填名称。面板 `5 → 3 → 2` 显示配置码 |
 | 单独更新 tsubasa | `nx upgrade tsubasa`（常规 `nx upgrade` 不包含它） |
 | 卸载 tsubasa 和全部客户端 | `nx rm tsubasa` |
 | 查看链接 | `nx links` 显示 Xray / sing-box 链接及 tsubasa 配置导出命令 |

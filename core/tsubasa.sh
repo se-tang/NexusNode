@@ -9,11 +9,10 @@
 # downloads the official binary and never redistributes it.
 # ==============================================================================
 
-TSUBASA_VERSION=301.01
+TSUBASA_VERSION=313.34
 TSUBASA_REPO=https://github.com/AFK-in-RL/tsubasa
 TSUBASA_CLIENT_REPO=https://github.com/AFK-in-RL/yamabiko
-# Measured with tsubasa-tun 301.01: the first QUIC flight of this site is one
-# this build can follow. A site that does not serve HTTP/3 only draws a warning.
+# Default look site for QUIC deployments.
 TSUBASA_DEFAULT_LOOK_SITE=www.kernel.org:443
 TSUBASA_DEFAULT_SUBNET=10.9.0.1/24
 TSUBASA_NOTICE='tsubasa by AFK-in-RL · PolyForm Noncommercial 1.0.0 · 非商业使用免费，商业使用需向作者申请许可'
@@ -56,8 +55,8 @@ ts_version() {
 # archive just because the checksum file at the same URL was replaced too.
 ts_pinned_hash() {
     case $1 in
-        tsubasa-301.01-linux-amd64.tar.gz) printf '%s' 274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e ;;
-        tsubasa-301.01-linux-arm64.tar.gz) printf '%s' dd73f3ab2891d03f1506cc93346db0f5e918f7cbc4fe3a1a2921595fd4543ebe ;;
+        tsubasa-313.34-linux-amd64.tar.gz) printf '%s' 3b021ad7aa36b9c31b0aa3940bccf31f66a40106e9891218618b9243a04ea95b ;;
+        tsubasa-313.34-linux-arm64.tar.gz) printf '%s' 3bb2efcc7d868d6e393a38afd4812283125e4a2b50091b2f426eaf07389f7654 ;;
         *) return 1 ;;
     esac
 }
@@ -120,6 +119,14 @@ ts_download() {
     fi
 }
 
+# -check parses the configuration without binding a port or opening TUN.
+# Never print the kernel's raw diagnostics here: a rejected peer can contain a password.
+ts_check_config() {
+    "$1" -check -config "$2" >/dev/null 2>&1 || {
+        ui_err "tsubasa $TSUBASA_VERSION 未通过配置校验，请核对 exit.toml 和 peers.toml。"; return 1
+    }
+}
+
 # Publish the binary and notices as one transaction. Keep the previous files
 # until a running service has actually restarted and passed the health check.
 ts_publish_binary() {
@@ -127,8 +134,36 @@ ts_publish_binary() {
     local -a files=(licenses/LICENSE licenses/NOTICE licenses/THIRD-PARTY-LICENSES.txt tsubasa-tun) paths=()
     local dir="$NEXUS_DIR/tsubasa"
     nx_directory "$dir" && nx_directory "$dir/licenses" || return 1
+    # Stage the old dual -> UDP conversion alongside the binary. Never infer a
+    # UDP endpoint from a TCP port or regenerate a client's password/address.
+    local exit_ name link item clients candidate
+    exit_=$(nx_tsubasa_exit)
+    if [[ -f $exit_ && $(nx_tsubasa_meta "$exit_" mode) == dual ]]; then
+        nx_owned "$exit_" && nx_owned "$(nx_tsubasa_peers)" && ts_validate_exit "$exit_" || return 1
+        ts_validate_peers "$(nx_tsubasa_peers)" "$(nx_tsubasa_field "$exit_" tun-addr)" || return 1
+        sed -e 's/^# nexus-mode: dual$/# nexus-mode: udp/' -e '/^# nexus-sni:/d' \
+            -e '/^tcp-\(listen\|cert\|key\)[[:space:]]*=/d' "$exit_" > "$work/new/exit.toml" || return 1
+        [[ $(nx_tsubasa_meta "$work/new/exit.toml" mode) == udp ]] && ts_validate_exit "$work/new/exit.toml" || return 1
+        chmod 600 "$work/new/exit.toml" || return 1
+        files+=(exit.toml)
+        clients=$(nx_tsubasa_clients) || return 1
+        while IFS= read -r name; do
+            ts_valid_client_name "$name" || return 1
+            item="tsubasa_${name}.txt"; link="$NEXUS_DIR/links/$item"
+            nx_verify_node_link "$link" || { ui_err "旧客户端 $name 的链接无法核实，已取消升级。"; return 1; }
+            grep -F "?obfs=tls#$name" "$link" > "$work/new/$item" || return 1
+            chmod 600 "$work/new/$item" || return 1
+            files+=("$item")
+        done <<< "$clients"
+    fi
+    if [[ -f $exit_ ]]; then
+        candidate=$exit_
+        [[ ! -f $work/new/exit.toml ]] || candidate="$work/new/exit.toml"
+        nx_tsubasa_deployed && ts_check_config "$work/new/tsubasa-tun" "$candidate" || return 1
+    fi
     for i in "${!files[@]}"; do
         paths[i]="$dir/${files[i]}"
+        if [[ ${files[i]} == tsubasa_*.txt ]]; then paths[i]="$NEXUS_DIR/links/${files[i]}"; fi
         [[ ${files[i]} != tsubasa-tun ]] || paths[i]="$NEXUS_BIN/tsubasa-tun"
         nx_snapshot_file "${paths[i]}" "$work/old-$i" || return 1
     done
@@ -192,7 +227,15 @@ upgrade_tsubasa_binary() {
     nx_available "$bin" || return 1
     if [[ ! -e $bin ]]; then ui_info '未安装 tsubasa，已跳过。'; return 0; fi
     cur=$(ts_version "$bin") || { ui_err '无法读取当前 tsubasa 版本。'; return 1; }
-    if [[ $cur == "$TSUBASA_VERSION" ]] && ts_licenses_present; then
+    local mode=''
+    if nx_tsubasa_has_config; then
+        nx_tsubasa_deployed || { ui_err '现有配置不完整，已取消升级。'; return 1; }
+        mode=$(nx_tsubasa_meta "$(nx_tsubasa_exit)" mode) || return 1
+    fi
+    if [[ $mode == dual ]]; then
+        ui_warn '313.34 取消独立 TCP 入口，将保留原 UDP 地址、密码与隧道地址。请同步更新客户端；原 TCP 放行规则请按需自行关闭。'
+    fi
+    if [[ $mode != dual && $cur == "$TSUBASA_VERSION" ]] && ts_licenses_present; then
         ui_ok "tsubasa 已是面板固定版本 (v${cur})"; return 0
     fi
     nx_guard_service nexus-tsubasa new || return 1
@@ -207,7 +250,7 @@ upgrade_tsubasa_binary() {
 }
 
 # ------------------------------------------------------------------------------
-# Static validation (tsubasa has no "check config" command)
+# Static checks supplement the 313.34 binary’s -check before a service restart.
 # ------------------------------------------------------------------------------
 ts_valid_ipv4() {
     local ip=$1 a b c d
@@ -447,7 +490,7 @@ ts_render_peers() {
     } > "$file"
 }
 
-# The share link(s) for one client. dual prints two lines (UDP, then TCP).
+# Legacy dual rendering is retained only for migration fixtures. Deployment rejects it.
 ts_render_link() {
     local mode=$1 host=$2 port=$3 pass=$4 name=$5 sni=$6 look_site=$7 tcp_port=$8
     case "$mode" in
@@ -462,25 +505,16 @@ ts_render_link() {
     esac
 }
 
-# The yamabiko client snippet that goes with a link. It is a complete, minimal
-# yamabiko.toml: save it under that name and run "yamabiko -config yamabiko.toml".
-# Two rules the real client enforces:
-#   - the nodes array must be on one line ("array missing closing ]" otherwise);
-#   - top-level keys come before the first [table], so tcp-insecure cannot sit
-#     under [obfs] (yamabiko reads it as "obfs.tcp-insecure" and refuses).
+# Minimal yamabiko.toml for 313.34.
+# Keep nodes on a single line and all global keys before [tables].
 ts_render_client_snippet() {
     local mode=$1 name=$2 ip=$3 subnet=$4 link=$5 active=$2
-    if [[ ${6:-} == --tcp ]]; then
-        [[ $mode == dual ]] || { ui_err '只有双入口模式提供 TCP 节点。'; return 1; }
-        active="$name-tcp"
-    fi
+    [[ -z ${6:-} ]] || { ui_err '313.34 已取消独立 TCP 入口。'; return 1; }
+    # Older, not-yet-upgraded deployments still store a pair in the link file.
     if [[ $mode == dual ]]; then
-        printf '# 自签证书：只有第二条 TCP 回退链接需要它\n'
-        printf 'tcp-insecure = true\n'
-        printf 'nodes = ["%s", "%s"]\n' "${link%%$'\n'*}" "${link#*$'\n'}"
-    else
-        printf 'nodes = ["%s"]\n' "$link"
+        link=$(grep -F "?obfs=tls#$name" <<< "$link") || return 1
     fi
+    printf 'nodes = ["%s"]\n' "$link"
     printf 'active = "%s"\n' "$active"
     printf 'tun-addr = "%s/%s"\n' "$ip" "${subnet#*/}"
     printf '\n[fec]\nenabled = true\n'
@@ -608,6 +642,7 @@ ts_service_healthy() {
     if [[ -z $port ]] || ! grep -qE "[:.]${port}[[:space:]]" <<< "$out"; then
         ui_err "服务在运行，但 UDP 端口 $port 未监听。"; ts_last_error; return 1
     fi
+    # Only a restored legacy deployment still has a TCP listener.
     if [[ $mode == dual ]]; then
         out=$(ss -ltn 2>/dev/null) || { ui_err '无法检查 TCP 监听状态。'; return 1; }
         if [[ -z $tcp_port ]] || ! grep -qE "[:.]${tcp_port}[[:space:]]" <<< "$out"; then
@@ -729,7 +764,8 @@ EOF
 # ------------------------------------------------------------------------------
 nx_commit_tsubasa() {
     local work=$1 mode=$2 port=$3 subnet=$4 tcp_port=$5
-    local name=$6 link=$7 cert_dir=${8:-} expected=${9:?} current
+    local name=$6 link=$7 expected=${9:?} current
+    [[ $mode != dual && -z $tcp_port && -z ${8:-} ]] || return 1
     local tx_service=nexus-tsubasa tx_start_attempted=0 tx_unit_written=0
     local exit_ peers unit link_file i ok=1 failed=0 was_active=0 was_enabled=0 keep_unit=0
     local -a paths
@@ -750,7 +786,6 @@ nx_commit_tsubasa() {
         elif [[ -L /etc/runlevels/default/nexus-tsubasa ]]; then was_enabled=1; fi
     fi
     paths=("$exit_" "$peers" "$link_file")
-    if [[ -n $cert_dir ]]; then paths+=("$cert_dir/cert.pem" "$cert_dir/key.pem"); fi
     for i in "${!paths[@]}"; do
         if [[ -e ${paths[i]} || -L ${paths[i]} ]]; then
             nx_available "${paths[i]}" || return 1
@@ -763,20 +798,14 @@ nx_commit_tsubasa() {
     nx_snapshot_file "$unit" "$work/unit" || return 1
     for i in "${!paths[@]}"; do nx_snapshot_file "${paths[i]}" "$work/file-$i" || return 1; done
 
-    if [[ -n $cert_dir ]]; then
-        chmod 644 "$work/staged_cert/cert.pem" && chmod 600 "$work/staged_cert/key.pem" &&
-            mv -f -- "$work/staged_cert/cert.pem" "$cert_dir/cert.pem" &&
-            mv -f -- "$work/staged_cert/key.pem" "$cert_dir/key.pem" &&
-            nx_record "$cert_dir/cert.pem" && nx_record "$cert_dir/key.pem" || ok=0
-    fi
     if (( ok )); then mv -f "$work/exit.toml" "$exit_" && nx_record "$exit_" || ok=0; fi
     if (( ok )); then mv -f "$work/peers.toml" "$peers" && nx_record "$peers" || ok=0; fi
     if (( ok )); then _nx_tsubasa_save_link "$link_file" "$link" || ok=0; fi
+    if (( ok )); then ts_check_config "$NEXUS_BIN/tsubasa-tun" "$exit_" || ok=0; fi
     if (( ok )); then create_tsubasa_service || ok=0; fi
     if (( ok )); then ts_service_healthy || ok=0; fi
     if (( ok )); then
         open_firewall_port "$port" udp || ui_warn "请检查 UDP 端口 $port 的放行状态。"
-        if [[ $mode == dual ]]; then open_firewall_port "$tcp_port" tcp || ui_warn "请检查 TCP 端口 $tcp_port 的放行状态。"; fi
         # peers.toml now holds one client; every other tsubasa link is stale.
         for i in "$NEXUS_DIR/links"/tsubasa_*.txt; do
             [[ -e $i || -L $i ]] || continue
@@ -828,7 +857,7 @@ nx_commit_tsubasa() {
 # ------------------------------------------------------------------------------
 ts_valid_client_name() {
     [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || { ui_err "客户端名称非法: $1 (只能是小写字母、数字和连字符，最长 32 位)"; return 1; }
-    [[ $1 != *-tcp ]] || { ui_err "客户端名称不能以 -tcp 结尾：dual 模式的 TCP 回退链接会用到这个后缀。"; return 1; }
+    [[ $1 != *-tcp ]] || { ui_err "客户端名称不能以 -tcp 结尾：该后缀保留给旧配置迁移。"; return 1; }
 }
 
 ts_next_client_name() {
@@ -900,18 +929,16 @@ ts_ask_deploy_port() {
 tui_tsubasa_deploy() (
     local mode=$1 udp_port='' tcp_port='' rc=0 NX_INPUT_EOF_STATUS=1
     ts_require_root && ts_gateway_preflight || return 1
+    [[ $mode != dual ]] || { ui_err '313.34 已取消双入口。'; return 1; }
     ts_ask_deploy_port UDP udp_port || rc=$?
-    if (( rc == 0 )) && [[ $mode == dual ]]; then
-        ts_ask_deploy_port TCP tcp_port "$udp_port" || rc=$?
-    fi
     if (( rc == 2 )); then ui_info '已取消部署。'; return 0; fi
     (( rc == 0 )) || return 1
-    ui_info "将使用 UDP $udp_port${tcp_port:+ · TCP $tcp_port}"
+    ui_info "将使用 UDP $udp_port"
     install_base_deps || return 1
     deploy_tsubasa_node "$mode" "$udp_port" '' '' '' '' '' "$tcp_port"
 )
 
-# Usage: deploy_tsubasa_node [udp|dual|quic|faketcp] [port] [subnet] [client] [sni] [look_site] [max_rate] [tcp_port] [policy]
+# Usage: deploy_tsubasa_node [udp|quic|faketcp] [port] [subnet] [client] [sni] [look_site] [max_rate] [tcp_port] [policy]
 deploy_tsubasa_node() (
     local NX_INPUT_EOF_STATUS=1
     trap 'exit 130' INT
@@ -920,12 +947,9 @@ deploy_tsubasa_node() (
     local mode=${1:-udp} port=${2:-} subnet_want=${3:-} client=${4:-} sni=${5:-} look_site=${6:-}
     local max_rate=${7:-} tcp_port=${8:-} policy=${9:-create}
 
-    case "$mode" in udp|dual|quic|faketcp) ;; *) ui_err "未知 tsubasa 模式: $mode (可选: udp | dual | quic | faketcp)"; return 1 ;; esac
+    case "$mode" in udp|quic|faketcp) ;; *) ui_err "未知 tsubasa 模式: $mode (可选: udp | quic | faketcp)"; return 1 ;; esac
     ts_valid_port "$port" || { ui_err '请用 --port 指定 UDP 端口（1–65535）。'; return 1; }
-    if [[ $mode == dual ]]; then
-        ts_valid_port "$tcp_port" || { ui_err '请用 --tcp-port 指定 TCP 端口（1–65535）。'; return 1; }
-        [[ $tcp_port != "$port" ]] || { ui_err 'TCP 和 UDP 需使用不同的端口。'; return 1; }
-    fi
+    [[ -z $tcp_port && -z $sni ]] || { ui_err '313.34 不支持独立 TCP 端口或 --sni。'; return 1; }
     [[ $policy == create || $policy == replace ]] || policy=create
     local expected
     expected=$(ts_deployment_state) || { ui_err '现有 tsubasa 配置缺失或归属不明，请先检查。'; return 1; }
@@ -962,10 +986,6 @@ deploy_tsubasa_node() (
         [[ $look_site == *:* ]] || look_site="${look_site}:443"
         (( 10#${look_site##*:} <= 65535 )) || { ui_err '伪装站点端口超出范围。'; return 1; }
     fi
-    if [[ $mode == dual ]]; then
-        [[ -n $sni ]] || sni='www.kernel.org'
-        sni=$(validate_sni "$sni") || { ui_err "无效的 SNI 域名。"; return 1; }
-    fi
     if [[ -n $max_rate ]]; then
         ts_valid_rate "$max_rate" || { ui_err "无效 --max-rate: $max_rate (示例 100M、1G)"; return 1; }
     fi
@@ -983,22 +1003,12 @@ deploy_tsubasa_node() (
     trap 'rm -rf -- "$work"' EXIT
     ts_render_exit "$work/exit.toml" "$mode" "$port" "$subnet" "$sni" "$look_site" "$max_rate" "$tcp_port" || return 1
     ts_render_peers "$work/peers.toml" "$client" "$pass" "$ip" || return 1
-    local cert_dir=''
-    if [[ $mode == dual ]]; then
-        cert_dir="$NEXUS_DIR/tsubasa/certs"
-        mkdir -m 700 "$work/staged_cert" || { rm -rf -- "$work"; return 1; }
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-            -keyout "$work/staged_cert/key.pem" -out "$work/staged_cert/cert.pem" \
-            -subj "/CN=${sni}" -addext "subjectAltName=DNS:${sni}" >/dev/null 2>&1 ||
-            { ui_err '生成自签证书失败。'; rm -rf -- "$work"; return 1; }
-    fi
-
     # Finish the short locked commit or rollback before accepting cancellation.
     trap ':' INT TERM HUP
     trap - EXIT
     local tx_rc=0
     nx_with_lock nx_commit_tsubasa "$work" "$mode" "$port" "$subnet" "$tcp_port" \
-        "$client" "$link" "$cert_dir" "$expected" || tx_rc=$?
+        "$client" "$link" '' "$expected" || tx_rc=$?
     # 2 keeps a recovery record; 1 means nothing was changed, so drop the staging directory.
     if (( tx_rc == 1 )) && [[ -d $work ]]; then rm -rf -- "$work"; fi
     (( tx_rc == 0 )) || return "$tx_rc"
@@ -1012,7 +1022,6 @@ ts_print_card() {
     local title
     case "$mode" in
         udp) title='tsubasa · UDP + 混淆' ;;
-        dual) title='tsubasa · UDP + TCP 回退' ;;
         quic) title='tsubasa · QUIC 伪装' ;;
         faketcp) title='tsubasa · UDP / fake-TCP 自适应' ;;
     esac
@@ -1021,11 +1030,9 @@ ts_print_card() {
     ui_rule
     printf '  %s服务地址  %s%s\n' "$C_GRAY" "$C_RESET" "$pub_ip"
     printf '  %sUDP 端口  %s%s\n' "$C_GRAY" "$C_RESET" "$port"
-    [[ $mode != dual ]] || printf '  %sTCP 端口  %s%s (SNI %s)\n' "$C_GRAY" "$C_RESET" "$tcp_port" "$sni"
     [[ $mode != quic ]] || printf '  %s伪装站点  %s%s\n' "$C_GRAY" "$C_RESET" "$look_site"
     printf '  %s隧道网段  %s%s  客户端 %s = %s\n' "$C_GRAY" "$C_RESET" "$subnet" "$name" "$ip"
     ui_info '节点管理 5 → 3：查看、复制 yamabiko.toml 或显示二维码。'
-    [[ $mode != dual ]] || ui_info 'UDP 不通时，选 5 → 3 → 4 扫 TCP 优先码。'
     if [[ $NON_INTERACTIVE == true ]]; then
         printf '\n  %s客户端配置 yamabiko.toml%s\n%s\n' "$C_BOLD" "$C_RESET" "$snippet"
     fi
@@ -1082,7 +1089,9 @@ add_tsubasa_client() {
     nx_guard_service nexus-tsubasa || return 1
     local exit_; exit_=$(nx_tsubasa_exit)
     ts_check_runtime_files || return 1
+    [[ $(ts_version "$NEXUS_BIN/tsubasa-tun") == "$TSUBASA_VERSION" ]] || { ui_err '请先运行 nx upgrade tsubasa。'; return 1; }
     mode=$(nx_tsubasa_meta "$exit_" mode) || { ui_err '服务配置缺少模式标记，无法生成链接。'; return 1; }
+    [[ $mode != dual ]] || { ui_err '请先执行 nx upgrade tsubasa 迁移旧双入口。'; return 1; }
     subnet=$(nx_tsubasa_field "$exit_" tun-addr) || { ui_err '服务配置缺少隧道网段。'; return 1; }
     port=$(nx_tsubasa_port) || { ui_err '服务配置缺少监听端口。'; return 1; }
     sni=$(nx_tsubasa_meta "$exit_" sni || true)
@@ -1134,7 +1143,6 @@ ts_show_client() {
     mode=$(nx_tsubasa_meta "$exit_" mode) && subnet=$(nx_tsubasa_field "$exit_" tun-addr) &&
         ip=$(nx_tsubasa_client_field "$name" ips) || return 1
     local profile
-    if [[ ${2:-} == --tcp && $mode != dual ]]; then ui_err '只有双入口模式提供 TCP 节点。'; return 1; fi
     profile=$(ts_render_client_snippet "$mode" "$name" "$ip" "$subnet" "$(<"$file")" "${2:-}") || return 1
     if [[ ${3:-} == --qr ]]; then
         ui_print_qr "$profile" toml
@@ -1148,9 +1156,9 @@ ts_links_cli() {
     if [[ -n $name && $name != --* ]]; then shift; else name=''; fi
     for flag in "$@"; do
         case "$flag" in
-            --tcp) [[ -z $pref ]] || return 1; pref=--tcp ;;
+            --tcp) ui_err '313.34 已取消独立 TCP 入口，请使用 UDP 配置。'; return 1 ;;
             --qr) [[ -z $format ]] || return 1; format=--qr ;;
-            *) ui_err '用法  nx links tsubasa [名称] [--tcp] [--qr]'; return 1 ;;
+            *) ui_err '用法  nx links tsubasa [名称] [--qr]'; return 1 ;;
         esac
     done
     ts_require_deployment || return 1
@@ -1167,12 +1175,11 @@ ts_links_cli() {
 # ------------------------------------------------------------------------------
 tui_tsubasa_menu() {
     local choice
-    ui_title 'tsubasa'
+    ui_title "tsubasa · v${TSUBASA_VERSION}"
     if nx_tsubasa_deployed; then
-        local n tcp
+        local n
         n=$(nx_tsubasa_clients | wc -l)
-        tcp=$(nx_tsubasa_field "$(nx_tsubasa_exit)" tcp-listen || true); tcp=${tcp#:}
-        ui_info "已部署 · ${n} 个客户端 · UDP $(nx_tsubasa_port 2>/dev/null || echo '?')${tcp:+ · TCP $tcp}"
+        ui_info "已部署 · ${n} 个客户端 · UDP $(nx_tsubasa_port 2>/dev/null || echo '?')"
         ui_info '查看配置、扫码或删除客户端，请到 5 → 3「节点管理」。'
         ui_option 1 '新增客户端' '分配独立的隧道地址'
         ui_option 2 '升级 tsubasa' '面板固定版本'
@@ -1188,17 +1195,15 @@ tui_tsubasa_menu() {
     else
         ui_info '面向高丢包 / 乱序 / UDP 受限链路的隧道出口，需搭配 yamabiko 客户端。'
         ui_option 1 'UDP + 混淆' '默认，最省事' default
-        ui_option 2 'UDP + TCP 双入口' '手填两个端口，支持 TCP 优先码'
-        ui_option 3 'QUIC 伪装' '端口看起来像访问一个真实站点'
-        ui_option 4 'UDP / fake-TCP 自适应' 'UDP 不通时自动换 fake-TCP'
-        ui_option 5 '升级 tsubasa' '面板固定版本'
+        ui_option 2 'QUIC 伪装' '端口看起来像访问一个真实站点'
+        ui_option 3 'UDP / fake-TCP 自适应' 'UDP 不通时自动换 fake-TCP'
+        ui_option 4 '升级 tsubasa' '面板固定版本'
         ui_menu_read 1 choice
         case "$choice" in
             1) tui_tsubasa_deploy udp ;;
-            2) tui_tsubasa_deploy dual ;;
-            3) tui_tsubasa_deploy quic ;;
-            4) tui_tsubasa_deploy faketcp ;;
-            5) upgrade_tsubasa_binary ;;
+            2) tui_tsubasa_deploy quic ;;
+            3) tui_tsubasa_deploy faketcp ;;
+            4) upgrade_tsubasa_binary ;;
             0) return ;;
             *) ui_warn '无效选项' ;;
         esac
