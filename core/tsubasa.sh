@@ -917,7 +917,7 @@ ts_ask_deploy_port() {
         [[ $def_port != "$exclude" ]] && break
     done
     while :; do
-        ui_ask "$proto 端口" "$def_port" value "随机" || return 1
+        ui_ask "$proto 端口（直接输入指定端口，0 取消）" "$def_port" value "回车随机" || return 1
         [[ $value != 0 ]] || return 2
         ts_valid_port "$value" || { ui_warn '请输入 1–65535 之间的端口号，不含前导零。'; continue; }
         if [[ $value == "$exclude" ]]; then ui_warn 'TCP 和 UDP 需使用不同的端口。'; continue; fi
@@ -1171,6 +1171,76 @@ ts_links_cli() {
     ts_show_client "$name" "$pref" "$format"
 }
 
+# Change only the listener and the authority of verified exported nodes. Keep the
+# credential file, public hosts (including bracketed IPv6) and per-mode queries.
+_ts_change_port_locked() (
+    local new=$1 expected=$2 old file mode names name work i failed=0 active=0 attempted=0 keep=0
+    local -a paths
+    ts_valid_port "$new" && ts_require_deployment && nx_guard_service nexus-tsubasa && ts_check_runtime_files || return 1
+    [[ $(ts_deployment_state) == "$expected" && -n $expected ]] || { ui_err '部署已变化，请刷新后重试。'; return 1; }
+    file=$(nx_tsubasa_exit); old=$(nx_tsubasa_port) || return 1
+    ts_valid_port "$old" || return 1
+    [[ $new != "$old" ]] || { ui_info '端口没有变化。'; return 0; }
+    mode=$(nx_tsubasa_meta "$file" mode) || return 1
+    [[ $mode != dual && $(ts_version "$NEXUS_BIN/tsubasa-tun") == "$TSUBASA_VERSION" ]] || { ui_err '请先升级到面板指定版本。'; return 1; }
+    names=$(nx_tsubasa_clients) || return 1
+    paths=("$file")
+    umask 077
+    work=$(mktemp -d "$NEXUS_DIR/tsubasa/.tx.XXXXXX") || return 1
+    trap 'if (( ! keep )); then rm -rf -- "$work"; fi' EXIT
+    sed -E "/^[[:space:]]*listen[[:space:]]*=/s/:${old}([^0-9]|$)/:${new}\\1/" "$file" > "$work/new-0" || return 1
+    [[ $(nx_tsubasa_field "$work/new-0" listen) == ":$new" ]] && ts_validate_exit "$work/new-0" &&
+        ts_check_config "$NEXUS_BIN/tsubasa-tun" "$work/new-0" || return 1
+    while IFS= read -r name; do
+        [[ -n $name ]] || continue
+        ts_valid_client_name "$name" || return 1
+        file="$NEXUS_DIR/links/tsubasa_${name}.txt"
+        nx_tsubasa_verify_link "$file" || { ui_err "客户端 $name 配置失效，未改动端口。"; return 1; }
+        i=${#paths[@]}; paths+=("$file")
+        sed "s/:${old}[?]/:${new}?/" "$file" > "$work/new-$i" || return 1
+    done <<< "$names"
+    for i in "${!paths[@]}"; do nx_snapshot_file "${paths[i]}" "$work/file-$i" || return 1; done
+    ui_service_active nexus-tsubasa && active=1
+    trap ':' INT TERM HUP
+    for i in "${!paths[@]}"; do
+        mv -f -- "$work/new-$i" "${paths[i]}" && nx_record "${paths[i]}" || { failed=1; break; }
+        if (( i )); then nx_tsubasa_verify_link "${paths[i]}" || { failed=1; break; }; fi
+    done
+    if (( ! failed && active )); then
+        attempted=1
+        nx_restart_verified nexus-tsubasa && ts_service_healthy || failed=1
+    fi
+    if (( failed )); then
+        failed=0
+        for i in "${!paths[@]}"; do nx_restore_file "${paths[i]}" "$work/file-$i" || failed=1; done
+        if (( attempted )); then nx_restart_verified nexus-tsubasa && ts_service_healthy || failed=1; fi
+        if (( failed )); then
+            keep=1; nx_keep_recovery "$work"
+            ui_err "改端口失败，回退未完成，请核对恢复文件  $work"; return 2
+        fi
+        ui_err '改端口失败，已恢复原配置。'; return 1
+    fi
+    open_firewall_port "$new" udp || ui_warn "请检查 UDP $new 的放行状态。"
+    ui_ok "UDP $old → $new · 已更新所有客户端配置，密码和隧道地址不变。"
+    ui_info '请同步修改设备上的端口，或到 5 → 3 → 2 重新扫码。请核对云防火墙与 NAT 映射，旧端口规则未删除。'
+    if (( ! active )); then ui_info '原服务未运行，已保持停止状态。'; fi
+)
+
+tui_tsubasa_change_port() (
+    local expected old value NX_INPUT_EOF_STATUS=1
+    ts_require_root && ts_require_deployment || return 1
+    expected=$(ts_deployment_state) && old=$(nx_tsubasa_port) || return 1
+    while :; do
+        ui_ask "新 UDP 端口（当前 $old，回车或 0 取消）" '' value || return 1
+        [[ -n $value && $value != 0 ]] || return 0
+        ts_valid_port "$value" && break
+        ui_warn '请输入 1–65535 之间的端口号，不含前导零。'
+    done
+    [[ $value != "$old" ]] || { ui_info '端口没有变化。'; return 0; }
+    nx_confirm "UDP $old → $value，运行中的服务会重启，所有设备需更新端口。" || return 0
+    nx_with_lock _ts_change_port_locked "$value" "$expected"
+)
+
 # Panel
 # ------------------------------------------------------------------------------
 tui_tsubasa_menu() {
@@ -1183,10 +1253,12 @@ tui_tsubasa_menu() {
         ui_info '查看配置、扫码或删除客户端，请到 5 → 3「节点管理」。'
         ui_option 1 '新增客户端' '分配独立的隧道地址'
         ui_option 2 '升级 tsubasa' '面板固定版本'
+        ui_option 3 '修改监听端口' '保留客户端、密码和隧道地址'
         ui_menu_read 1 choice
         case "$choice" in
             1) add_tsubasa_client ;;
             2) upgrade_tsubasa_binary ;;
+            3) tui_tsubasa_change_port ;;
             0) return ;;
             *) ui_warn '无效选项' ;;
         esac

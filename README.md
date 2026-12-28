@@ -47,7 +47,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/se-tang/NexusNode/main/insta
 
 回车选择该列的**粗体项**。Xray-core 的第 3–6 项需要自有域名。
 
-🟢 <kbd>3</kbd> → <kbd>1</kbd>　用 tsubasa 部署 **UDP + 混淆** 隧道出口，客户端用 yamabiko。面板回车默认随机填入端口；NAT 主机请填服务商分配的端口。
+🟢 <kbd>3</kbd> → <kbd>1</kbd>　用 tsubasa 部署 **UDP + 混淆** 隧道出口，客户端用 yamabiko。直接输入指定的 UDP 端口，回车才使用显示的随机值。NAT 主机请填服务商分配的端口。
 
 <details>
 <summary>🟢 tsubasa 是什么？三种模式怎么选？</summary>
@@ -58,9 +58,9 @@ tsubasa 是 [AFK-in-RL](https://github.com/AFK-in-RL/tsubasa) 写的隧道协议
 | :---: | --- | --- |
 | <kbd>1</kbd> | **UDP + 混淆** | 默认，最省事 |
 | <kbd>2</kbd> | QUIC 伪装 | 端口看起来像访问一个真实站点 |
-| <kbd>3</kbd> | UDP / fake-TCP 自适应 | UDP 不通时自动换 fake-TCP |
+| <kbd>3</kbd> | UDP / fake-TCP 自适应 | 需要支持 fake-TCP 的客户端；澄渡只用其中的 UDP 入口 |
 
-已有部署时，按 `3 → 1` 新增客户端。按 `5 → 3` 查看或复制完整的 `yamabiko.toml`，也可以直接扫码导入。每台设备应使用独立客户端，保留分配的 `tun-addr`。配置含密码，请勿公开。
+已有部署时，按 `3 → 1` 新增客户端，`3 → 3` 修改监听端口（保留客户端、密码和隧道地址）。换端口后，请在各设备上更新端口或重新扫码。按 `5 → 3` 查看或复制完整的 `yamabiko.toml`，也可以直接扫码导入。每台设备应使用独立客户端，保留分配的 `tun-addr`。配置含密码，请勿公开。
 
 需要支持 TUN 的 Linux x86_64 / arm64 服务器。服务以 root 运行并管理转发与 NAT。增删客户端会短暂重启服务。详见 [前置条件、模式与常见问题](docs/tsubasa.md)。
 

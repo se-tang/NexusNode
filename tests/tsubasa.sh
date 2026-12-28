@@ -907,6 +907,41 @@ test_13_tui_ports() (
     echo 'PASS: 13'
 )
 
+test_15_port_change() (
+    echo '--- Test 15: listener change / atomic rollback'
+    local mode before port expected f
+    for mode in udp quic faketcp; do (
+        setup_tsubasa_case "port-$mode"
+        NON_INTERACTIVE=false
+        deploy_tsubasa_node "$mode" 47776 '' phone '' '' 100M > /dev/null
+        add_tsubasa_client pc > /dev/null
+        before=$(cat "$(nx_tsubasa_peers)")
+        expected=$(ts_deployment_state)
+        tui_tsubasa_menu <<< $'3\n47777\nn' >/dev/null
+        is "$(nx_tsubasa_port)" 47776
+        tui_tsubasa_menu <<< $'3\nbad\n47778\ny' >/dev/null
+        is "$(nx_tsubasa_port)" 47778
+        is "$(cat "$(nx_tsubasa_peers)")" "$before"
+        is "$(nx_tsubasa_field "$(nx_tsubasa_exit)" max-rate)" 100M
+        reject nx_with_lock _ts_change_port_locked 47779 "$expected" >/dev/null
+        nx_restart_verified() { [[ $(nx_tsubasa_port) != 47779 ]]; }
+        reject tui_tsubasa_change_port <<< $'47779\ny' >/dev/null
+        is "$(nx_tsubasa_port)" 47778
+        for f in phone pc; do
+            nx_verify_node_link "$NEXUS_DIR/links/tsubasa_${f}.txt"
+            ts_show_client "$f" | grep -F ':47778?' > /dev/null
+        done
+        ui_service_active() { return 1; }
+        nx_restart_verified() { touch "$NX_RUN/restarted"; return 1; }
+        tui_tsubasa_change_port <<< $'47780\ny' >/dev/null
+        [[ ! -e $NX_RUN/restarted ]]; is "$(nx_tsubasa_port)" 47780
+        echo bad >> "$NEXUS_DIR/links/tsubasa_pc.txt"
+        reject tui_tsubasa_change_port <<< $'47781\ny' >/dev/null
+        is "$(nx_tsubasa_port)" 47780
+    ); done
+    echo 'PASS: 15'
+)
+
 test_14_readers_deps() (
     echo '--- Test 14: consistent config readers and minimal host dependencies'
     setup_tsubasa_case r14
@@ -961,6 +996,7 @@ case "${1:-all}" in
     12) test_12_container ;;
     13) test_13_tui_ports ;;
     14) test_14_readers_deps ;;
+    15) test_15_port_change ;;
     all)
         test_01_render
         test_02_peers
@@ -976,6 +1012,7 @@ case "${1:-all}" in
         test_12_container
         test_13_tui_ports
         test_14_readers_deps
+        test_15_port_change
         echo "All tsubasa tests passed."
         ;;
 esac
